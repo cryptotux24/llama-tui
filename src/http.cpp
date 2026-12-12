@@ -4,6 +4,8 @@
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <netdb.h>
+#include <poll.h>
+#include <fcntl.h>
 #include <unistd.h>
 #include <cstring>
 #include <cstdlib>
@@ -14,406 +16,565 @@
 
 namespace {
 
-bool parse_url(const std::string& url, std::string& host, std::string& port, std::string& path) {
-    const std::string prefix = "http://";
-    if (url.size() < prefix.size() || url.compare(0, prefix.size(), prefix) != 0) return false;
-    std::string rest = url.substr(prefix.size());
-    size_t slash = rest.find('/');
-    std::string hostport = (slash == std::string::npos) ? rest : rest.substr(0, slash);
-    path = (slash == std::string::npos) ? "/" : rest.substr(slash);
-    size_t colon = hostport.find(':');
-    if (colon == std::string::npos) {
-        host = hostport;
-        port = "80";
-    } else {
-        host = hostport.substr(0, colon);
-        port = hostport.substr(colon + 1);
-    }
-    return !host.empty();
-}
+    using Clock = std::chrono::steady_clock;
 
-int tcp_connect(const std::string& host, std::string& port_, long timeout_sec, std::string& err) {
-    struct addrinfo hints;
-    std::memset(&hints, 0, sizeof(hints));
-    hints.ai_family = AF_UNSPEC;
-    hints.ai_socktype = SOCK_STREAM;
-    struct addrinfo* res = nullptr;
-    int rc = getaddrinfo(host.c_str(), port_.c_str(), &hints, &res);
-    if (rc != 0) {
-        err = std::string("DNS error: ") + gai_strerror(rc);
-        return -1;
-    }
-    int fd = -1;
-    for (struct addrinfo* p = res; p; p = p->ai_next) {
-        fd = socket(p->ai_family, p->ai_socktype, p->ai_protocol);
-        if (fd < 0) continue;
-        struct timeval tv;
-        tv.tv_sec = timeout_sec;
-        tv.tv_usec = 0;
-        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-        if (connect(fd, p->ai_addr, p->ai_addrlen) == 0) break;
-        close(fd);
-        fd = -1;
-    }
-    freeaddrinfo(res);
-    if (fd < 0) err = "connection to " + host + ":" + port_ + " failed";
-    return fd;
-}
+    constexpr int    kSliceMs           = 200;                // poll slice: abort/deadline check interval
+    constexpr size_t kMaxHeaderBytes    = 1024 * 1024;
+    constexpr size_t kMaxBodyBytes      = 256u * 1024 * 1024;
+    constexpr long   kSseDeadlineSec    = 1800;               // overall limit for one SSE request
+    constexpr long   kConnectTimeoutSec = 30;
 
-bool send_all(int fd, const std::string& data, std::string& err) {
-    size_t sent = 0;
-    while (sent < data.size()) {
-        ssize_t n = send(fd, data.data() + sent, data.size() - sent, MSG_NOSIGNAL);
-        if (n <= 0) {
+    // RAII socket closer
+    struct Fd {
+        int fd;
+        explicit Fd(int f) : fd(f) {}
+        ~Fd() { if (fd >= 0) close(fd); }
+        Fd(const Fd&) = delete;
+        Fd& operator=(const Fd&) = delete;
+    };
+
+    struct Url {
+        std::string host; // without brackets for IPv6 literals
+        std::string port;
+        std::string path;
+        bool ipv6 = false;
+    };
+
+    bool parse_url(const std::string& url, Url& u) {
+        for (unsigned char c : url) {
+            if (c <= 0x20 || c == 0x7f) return false; // no whitespace/control chars (header injection)
+        }
+        const std::string prefix = "http://";
+        if (url.size() < prefix.size() || url.compare(0, prefix.size(), prefix) != 0) return false;
+        std::string rest = url.substr(prefix.size());
+        size_t hash = rest.find('#');
+        if (hash != std::string::npos) rest.erase(hash);
+        size_t end = rest.find_first_of("/?");
+        std::string hostport = rest.substr(0, end);
+        u.path = (end == std::string::npos) ? "/" : rest.substr(end);
+        if (u.path[0] == '?') u.path = "/" + u.path;
+        if (hostport.find('@') != std::string::npos) return false; // userinfo not supported
+
+        u.port = "80";
+        u.ipv6 = false;
+        if (!hostport.empty() && hostport[0] == '[') { // IPv6 literal: [::1]:8080
+            size_t rb = hostport.find(']');
+            if (rb == std::string::npos) return false;
+            u.host = hostport.substr(1, rb - 1);
+            u.ipv6 = true;
+            std::string after = hostport.substr(rb + 1);
+            if (!after.empty()) {
+                if (after[0] != ':') return false;
+                u.port = after.substr(1);
+            }
+        } else {
+            size_t colon = hostport.find(':');
+            if (colon == std::string::npos) {
+                u.host = hostport;
+            } else {
+                u.host = hostport.substr(0, colon);
+                u.port = hostport.substr(colon + 1);
+            }
+        }
+        if (u.host.empty()) return false;
+        if (u.port.empty() || u.port.size() > 5) return false;
+        for (char c : u.port) {
+            if (!std::isdigit((unsigned char)c)) return false;
+        }
+        long p = std::strtol(u.port.c_str(), nullptr, 10);
+        return p >= 1 && p <= 65535;
+    }
+
+    std::string host_header(const Url& u) {
+        std::string h = u.ipv6 ? "[" + u.host + "]" : u.host;
+        if (u.port != "80") h += ":" + u.port;
+        return h;
+    }
+
+    int slice_for(Clock::time_point deadline) {
+        auto now = Clock::now();
+        if (now >= deadline) return 0;
+        long remain = (long)std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+        return (int)std::max(1L, std::min<long>(remain, kSliceMs));
+    }
+
+    // Non-blocking connect with timeout per address and abort polling.
+    int tcp_connect(const Url& u, long timeout_sec, const HttpAbortFn& aborted, std::string& err) {
+        struct addrinfo hints;
+        std::memset(&hints, 0, sizeof(hints));
+        hints.ai_family = AF_UNSPEC;
+        hints.ai_socktype = SOCK_STREAM;
+        struct addrinfo* res = nullptr;
+        int rc = getaddrinfo(u.host.c_str(), u.port.c_str(), &hints, &res);
+        if (rc != 0) {
+            err = std::string("DNS error: ") + gai_strerror(rc);
+            return -1;
+        }
+        int result = -1;
+        bool was_aborted = false;
+        for (struct addrinfo* p = res; p && !was_aborted; p = p->ai_next) {
+            int fd = socket(p->ai_family, p->ai_socktype, p->ai_protocol);
+            if (fd < 0) continue;
+            int fl = fcntl(fd, F_GETFL, 0);
+            if (fl < 0 || fcntl(fd, F_SETFL, fl | O_NONBLOCK) < 0) {
+                close(fd);
+                continue;
+            }
+            bool connected = false;
+            if (connect(fd, p->ai_addr, p->ai_addrlen) == 0) {
+                connected = true;
+            } else if (errno == EINPROGRESS) {
+                const auto deadline = Clock::now() + std::chrono::seconds(timeout_sec);
+                for (;;) {
+                    if (aborted && aborted()) { was_aborted = true; break; }
+                    int slice = slice_for(deadline);
+                    if (slice == 0) break; // timeout
+                    struct pollfd pfd;
+                    pfd.fd = fd;
+                    pfd.events = POLLOUT;
+                    pfd.revents = 0;
+                    int pr = poll(&pfd, 1, slice);
+                    if (pr < 0) {
+                        if (errno == EINTR) continue;
+                        break;
+                    }
+                    if (pr == 0) continue;
+                    int soerr = 0;
+                    socklen_t sl = sizeof(soerr);
+                    if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &soerr, &sl) == 0 && soerr == 0) connected = true;
+                    break;
+                }
+            }
+            if (connected) {
+                result = fd;
+                break;
+            }
+            close(fd);
+        }
+        freeaddrinfo(res);
+        if (result < 0) {
+            if (was_aborted) err = "aborted";
+            else err = "connection to " + u.host + ":" + u.port + " failed";
+        }
+        return result;
+    }
+
+    bool send_all(int fd, const std::string& data, Clock::time_point deadline,
+                  const HttpAbortFn& aborted, std::string& err) {
+        size_t sent = 0;
+        while (sent < data.size()) {
+            if (aborted && aborted()) { err = "aborted"; return false; }
+            if (Clock::now() >= deadline) { err = "send timeout"; return false; }
+            ssize_t n = send(fd, data.data() + sent, data.size() - sent, MSG_NOSIGNAL);
+            if (n > 0) {
+                sent += (size_t)n;
+                continue;
+            }
+            if (n < 0 && errno == EINTR) continue;
+            if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                struct pollfd pfd;
+                pfd.fd = fd;
+                pfd.events = POLLOUT;
+                pfd.revents = 0;
+                int pr = poll(&pfd, 1, kSliceMs);
+                if (pr < 0 && errno != EINTR) { err = "send failed"; return false; }
+                continue;
+            }
             err = "send failed";
             return false;
         }
-        sent += (size_t)n;
-    }
-    return true;
-}
+        return true;
+                  }
 
-// recv into buf. Returns: 1 = data, 0 = timeout, -1 = error/close.
-int recv_some(int fd, std::string& out) {
-    char tmp[16384];
-    for (;;) {
-        ssize_t n = recv(fd, tmp, sizeof(tmp), 0);
-        if (n > 0) {
-            out.append(tmp, tmp + n);
-            return 1;
-        }
-        if (n == 0) return -1;
-        if (errno == EINTR) continue;
-        if (errno == EAGAIN || errno == EWOULDBLOCK) return 0;
-        return -1;
-    }
-}
+                  enum class Recv { Data, Timeout, Closed, Error, Aborted };
 
-std::string to_lower(std::string s) {
-    for (auto& c : s) c = (char)std::tolower((unsigned char)c);
-    return s;
-}
+                  // Waits for data until `deadline`, polling `aborted` every kSliceMs.
+                  Recv recv_wait(int fd, std::string& out, Clock::time_point deadline, const HttpAbortFn& aborted) {
+                      char tmp[16384];
+                      for (;;) {
+                          if (aborted && aborted()) return Recv::Aborted;
+                          int slice = slice_for(deadline);
+                          if (slice == 0) return Recv::Timeout;
+                          struct pollfd pfd;
+                          pfd.fd = fd;
+                          pfd.events = POLLIN;
+                          pfd.revents = 0;
+                          int pr = poll(&pfd, 1, slice);
+                          if (pr < 0) {
+                              if (errno == EINTR) continue;
+                              return Recv::Error;
+                          }
+                          if (pr == 0) continue;
+                          ssize_t n = recv(fd, tmp, sizeof(tmp), 0);
+                          if (n > 0) {
+                              out.append(tmp, (size_t)n);
+                              return Recv::Data;
+                          }
+                          if (n == 0) return Recv::Closed;
+                          if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
+                          return Recv::Error;
+                      }
+                  }
 
-std::string trim(const std::string& s) {
-    size_t b = s.find_first_not_of(" \t");
-    if (b == std::string::npos) return "";
-    size_t e = s.find_last_not_of(" \t");
-    return s.substr(b, e - b + 1);
-}
+                  std::string recv_error(Recv r, const char* what) {
+                      switch (r) {
+                          case Recv::Timeout: return std::string("Timeout waiting for ") + what;
+                          case Recv::Closed:  return std::string("Connection closed prematurely (") + what + ")";
+                          case Recv::Aborted: return "aborted";
+                          default:            return std::string("Connection error (") + what + ")";
+                      }
+                  }
 
-struct HeadInfo {
-    long status = 0;
-    bool chunked = false;
-    long content_length = -1;
-};
+                  std::string to_lower(std::string s) {
+                      for (auto& c : s) c = (char)std::tolower((unsigned char)c);
+                      return s;
+                  }
 
-// Chunk state machine: decodes chunk-framed data from `raw` into `out`.
-// state: 0 = chunk header, 1 = chunk data, 2 = CRLF after the chunk.
-// Returns: true when a zero-size chunk (end of stream) was reached.
-// Important: the CRLF after each chunk must be skipped explicitly,
-// otherwise it would be parsed as a size-0 chunk header on the next pass.
-bool chunk_decode(std::string& raw, std::string& out, size_t& chunk_left, int& state) {
-    while (!raw.empty()) {
-        if (state == 0) { // chunk header
-            size_t pos = raw.find("\r\n");
-            if (pos == std::string::npos) return false;
-            std::string szline = raw.substr(0, pos);
-            size_t sc = szline.find(';');
-            if (sc != std::string::npos) szline = szline.substr(0, sc);
-            size_t sz = strtoul(szline.c_str(), nullptr, 16);
-            raw.erase(0, pos + 2);
-            if (sz == 0) return true; // Ende
-            chunk_left = sz;
-            state = 1;
-        } else if (state == 1) { // Chunk-Daten
-            size_t n = std::min(chunk_left, raw.size());
-            out.append(raw, 0, n);
-            raw.erase(0, n);
-            chunk_left -= n;
-            if (chunk_left == 0) state = 2;
-        } else { // CRLF after the chunk
-            if (raw.size() < 2) return false; // auf mehr Daten warten
-            raw.erase(0, 2);
-            state = 0;
-        }
-    }
-    return false;
-}
+                  std::string trim(const std::string& s) {
+                      size_t b = s.find_first_not_of(" \t");
+                      if (b == std::string::npos) return "";
+                      size_t e = s.find_last_not_of(" \t");
+                      return s.substr(b, e - b + 1);
+                  }
 
-// Reads until end of headers ("\r\n\r\n"); remaining bytes stay in buf.
-bool read_headers(int fd, HeadInfo& hi, std::string& buf, std::string& err) {
-    for (;;) {
-        size_t pos = buf.find("\r\n\r\n");
-        if (pos != std::string::npos) {
-            std::string head = buf.substr(0, pos);
-            buf.erase(0, pos + 4);
-            size_t sp1 = head.find(' ');
-            if (sp1 == std::string::npos) {
-                err = "Invalid status line";
-                return false;
-            }
-            hi.status = strtol(head.substr(sp1 + 1, 3).c_str(), nullptr, 10);
-            size_t nl = head.find('\n');
-            size_t start = (nl == std::string::npos) ? head.size() : nl + 1;
-            while (start < head.size()) {
-                size_t e = head.find('\n', start);
-                if (e == std::string::npos) e = head.size();
-                std::string line = head.substr(start, e - start);
-                if (!line.empty() && line.back() == '\r') line.pop_back();
-                size_t cp = line.find(':');
-                if (cp != std::string::npos) {
-                    std::string name = to_lower(trim(line.substr(0, cp)));
-                    std::string value = trim(line.substr(cp + 1));
-                    if (name == "transfer-encoding" && to_lower(value).find("chunked") != std::string::npos) {
-                        hi.chunked = true;
-                    }
-                    if (name == "content-length") {
-                        hi.content_length = strtol(value.c_str(), nullptr, 10);
-                    }
-                }
-                start = e + 1;
-            }
-            return true;
-        }
-        if (buf.size() > 4 * 1024 * 1024) {
-            err = "Headers too large";
-            return false;
-        }
-        int r = recv_some(fd, buf);
-        if (r < 0) {
-            err = "Connection closed (during headers)";
-            return false;
-        }
-        if (r == 0) {
-            err = "Timeout waiting for headers";
-            return false;
-        }
-    }
-}
+                  bool has_crlf(const std::string& s) {
+                      return s.find_first_of("\r\n") != std::string::npos;
+                  }
+
+                  std::string build_request(const std::string& method, const Url& u, const std::string& body,
+                                            const HttpHeaderList& extra, const char* accept, bool force_json) {
+                      std::string req = method + " " + u.path + " HTTP/1.1\r\n";
+                      req += "Host: " + host_header(u) + "\r\n";
+                      req += "User-Agent: llama-tui/1.0\r\n";
+                      req += std::string("Accept: ") + accept + "\r\n";
+                      req += "Connection: close\r\n";
+                      if (force_json || !body.empty()) req += "Content-Type: application/json\r\n";
+                      for (const auto& h : extra) {
+                          if (h.name.empty() || has_crlf(h.name) || has_crlf(h.value)) continue; // never allow header injection
+                          req += h.name + ": " + h.value + "\r\n";
+                      }
+                      req += "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n";
+                      req += body;
+                      return req;
+                                            }
+
+                                            struct HeadInfo {
+                                                long status = 0;
+                                                bool chunked = false;
+                                                long content_length = -1;
+                                            };
+
+                                            enum class ChunkResult { More, Done, Bad };
+
+                                            // Chunk state machine: decodes chunk-framed data from `raw` into `out`.
+                                            // state: 0 = chunk header, 1 = chunk data, 2 = CRLF after the chunk.
+                                            // Returns Done when the zero-size terminating chunk was reached, Bad for a
+                                            // malformed chunk header, More if more input is needed.
+                                            // Important: the CRLF after each chunk must be skipped explicitly,
+                                            // otherwise it would be parsed as a size-0 chunk header on the next pass.
+                                            ChunkResult chunk_decode(std::string& raw, std::string& out, size_t& chunk_left, int& state) {
+                                                while (!raw.empty()) {
+                                                    if (state == 0) { // chunk header
+                                                        size_t pos = raw.find("\r\n");
+                                                        if (pos == std::string::npos) return raw.size() > 65536 ? ChunkResult::Bad : ChunkResult::More;
+                                                        std::string szline = raw.substr(0, pos);
+                                                        size_t sc = szline.find(';');
+                                                        if (sc != std::string::npos) szline.erase(sc);
+                                                        szline = trim(szline);
+                                                        if (szline.empty() || szline.size() > 16) return ChunkResult::Bad;
+                                                        for (char c : szline) {
+                                                            if (!std::isxdigit((unsigned char)c)) return ChunkResult::Bad;
+                                                        }
+                                                        size_t sz = (size_t)std::strtoull(szline.c_str(), nullptr, 16);
+                                                        raw.erase(0, pos + 2);
+                                                        if (sz == 0) return ChunkResult::Done;
+                                                        chunk_left = sz;
+                                                        state = 1;
+                                                    } else if (state == 1) { // chunk data
+                                                        size_t n = std::min(chunk_left, raw.size());
+                                                        out.append(raw, 0, n);
+                                                        raw.erase(0, n);
+                                                        chunk_left -= n;
+                                                        if (chunk_left == 0) state = 2;
+                                                    } else { // CRLF after the chunk
+                                                        if (raw.size() < 2) return ChunkResult::More;
+                                                        if (raw[0] != '\r' || raw[1] != '\n') return ChunkResult::Bad;
+                                                        raw.erase(0, 2);
+                                                        state = 0;
+                                                    }
+                                                }
+                                                return ChunkResult::More;
+                                            }
+
+                                            // Reads until end of headers ("\r\n\r\n"); remaining bytes stay in buf.
+                                            // Interim 1xx responses are skipped.
+                                            bool read_headers(int fd, HeadInfo& hi, std::string& buf, Clock::time_point deadline,
+                                                              const HttpAbortFn& aborted, std::string& err) {
+                                                for (;;) {
+                                                    size_t pos = buf.find("\r\n\r\n");
+                                                    if (pos != std::string::npos) {
+                                                        std::string head = buf.substr(0, pos);
+                                                        buf.erase(0, pos + 4);
+                                                        hi = HeadInfo();
+                                                        size_t sp1 = head.find(' ');
+                                                        if (sp1 == std::string::npos) {
+                                                            err = "Invalid status line";
+                                                            return false;
+                                                        }
+                                                        hi.status = std::strtol(head.substr(sp1 + 1, 3).c_str(), nullptr, 10);
+                                                        if (hi.status < 100 || hi.status > 599) {
+                                                            err = "Invalid status line";
+                                                            return false;
+                                                        }
+                                                        size_t nl = head.find('\n');
+                                                        size_t start = (nl == std::string::npos) ? head.size() : nl + 1;
+                                                        while (start < head.size()) {
+                                                            size_t e = head.find('\n', start);
+                                                            if (e == std::string::npos) e = head.size();
+                                                            std::string line = head.substr(start, e - start);
+                                                            if (!line.empty() && line.back() == '\r') line.pop_back();
+                                                            size_t cp = line.find(':');
+                                                            if (cp != std::string::npos) {
+                                                                std::string name = to_lower(trim(line.substr(0, cp)));
+                                                                std::string value = trim(line.substr(cp + 1));
+                                                                if (name == "transfer-encoding" && to_lower(value).find("chunked") != std::string::npos) {
+                                                                    hi.chunked = true;
+                                                                }
+                                                                if (name == "content-length") {
+                                                                    char* endp = nullptr;
+                                                                    long long v = std::strtoll(value.c_str(), &endp, 10);
+                                                                    if (endp != value.c_str() && v >= 0) hi.content_length = (long)v;
+                                                                }
+                                                            }
+                                                            start = e + 1;
+                                                        }
+                                                        if (hi.status >= 100 && hi.status < 200 && hi.status != 101) continue; // interim: wait for the real one
+                                                        return true;
+                                                    }
+                                                    if (buf.size() > kMaxHeaderBytes) {
+                                                        err = "Headers too large";
+                                                        return false;
+                                                    }
+                                                    Recv r = recv_wait(fd, buf, deadline, aborted);
+                                                    if (r != Recv::Data) {
+                                                        err = (r == Recv::Closed) ? "Connection closed (during headers)" : recv_error(r, "headers");
+                                                        return false;
+                                                    }
+                                                }
+                                                              }
+
+                                                              // Reads the response body (chunked / Content-Length / until close) into `body`.
+                                                              // `buf` holds leftover bytes from the header phase. idle_sec is the maximum
+                                                              // time to wait for more data.
+                                                              bool read_body(int fd, const HeadInfo& hi, bool no_body, std::string& buf, std::string& body,
+                                                                             long idle_sec, const HttpAbortFn& aborted, std::string& err, size_t max_bytes) {
+                                                                  if (no_body) return true;
+                                                                  auto idle = [&] { return Clock::now() + std::chrono::seconds(idle_sec); };
+
+                                                                  if (hi.chunked) {
+                                                                      size_t chunk_left = 0;
+                                                                      int cstate = 0;
+                                                                      for (;;) {
+                                                                          ChunkResult cr = chunk_decode(buf, body, chunk_left, cstate);
+                                                                          if (cr == ChunkResult::Done) return true;
+                                                                          if (cr == ChunkResult::Bad) {
+                                                                              err = "Invalid chunked encoding";
+                                                                              return false;
+                                                                          }
+                                                                          if (body.size() > max_bytes) {
+                                                                              err = "Response too large";
+                                                                              return false;
+                                                                          }
+                                                                          Recv r = recv_wait(fd, buf, idle(), aborted);
+                                                                          if (r != Recv::Data) {
+                                                                              err = recv_error(r, "chunked body");
+                                                                              return false;
+                                                                          }
+                                                                      }
+                                                                  }
+
+                                                                  // Non-chunked: the rest of buf (from the header phase) belongs to the body.
+                                                                  // Important: adopt it even if the connection is already closed.
+                                                                  body += buf;
+                                                                  buf.clear();
+                                                                  if (hi.content_length >= 0) {
+                                                                      const size_t want = (size_t)hi.content_length;
+                                                                      if (want > max_bytes) {
+                                                                          err = "Response too large";
+                                                                          return false;
+                                                                      }
+                                                                      while (body.size() < want) {
+                                                                          Recv r = recv_wait(fd, buf, idle(), aborted);
+                                                                          if (r != Recv::Data) {
+                                                                              err = recv_error(r, "body");
+                                                                              return false;
+                                                                          }
+                                                                          body += buf;
+                                                                          buf.clear();
+                                                                      }
+                                                                      if (body.size() > want) body.resize(want);
+                                                                      return true;
+                                                                  }
+                                                                  // no length given: read until the server closes the connection
+                                                                  for (;;) {
+                                                                      if (body.size() > max_bytes) {
+                                                                          err = "Response too large";
+                                                                          return false;
+                                                                      }
+                                                                      Recv r = recv_wait(fd, buf, idle(), aborted);
+                                                                      if (r == Recv::Closed) return true;
+                                                                      if (r != Recv::Data) {
+                                                                          err = recv_error(r, "body");
+                                                                          return false;
+                                                                      }
+                                                                      body += buf;
+                                                                      buf.clear();
+                                                                  }
+                                                                             }
 
 } // namespace
 
 HttpResult http_request(const std::string& url, const std::string& method,
                         const std::string& body,
                         const HttpHeaderList& extra_headers,
-                        long timeout_sec) {
+                        long timeout_sec,
+                        const HttpAbortFn& aborted) {
     HttpResult res;
-    std::string host, port, path;
-    if (!parse_url(url, host, port, path)) {
+    Url u;
+    if (!parse_url(url, u)) {
         res.error = "Invalid URL (only http:// is supported): " + url;
         return res;
     }
-    int fd = tcp_connect(host, port, timeout_sec, res.error);
+    int fd = tcp_connect(u, timeout_sec, aborted, res.error);
     if (fd < 0) return res;
+    Fd guard(fd);
+    auto idle = [&] { return Clock::now() + std::chrono::seconds(timeout_sec); };
 
-    std::string req = method + " " + path + " HTTP/1.1\r\n"
-                    + "Host: " + host + ":" + port + "\r\n"
-                    + "User-Agent: llama-tui/1.0\r\n"
-                    + "Accept: */*\r\n"
-                    + "Connection: close\r\n";
-    for (const auto& h : extra_headers) {
-        req += h.name + ": " + h.value + "\r\n";
-    }
-    if (!body.empty()) {
-        req += "Content-Type: application/json\r\n";
-    }
-    req += "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n";
-    req += body;
-
-    if (!send_all(fd, req, res.error)) {
-        close(fd);
-        return res;
-    }
+    std::string req = build_request(method, u, body, extra_headers, "*/*", false);
+    if (!send_all(fd, req, idle(), aborted, res.error)) return res;
 
     HeadInfo hi;
     std::string buf;
-    if (!read_headers(fd, hi, buf, res.error)) {
-        close(fd);
-        return res;
-    }
+    if (!read_headers(fd, hi, buf, idle(), aborted, res.error)) return res;
     res.status = hi.status;
 
-    if (hi.chunked) {
-        size_t chunk_left = 0;
-        int cstate = 0;
-        for (;;) {
-            if (chunk_decode(buf, res.body, chunk_left, cstate)) break;
-            int r = recv_some(fd, buf);
-            if (r < 0) break;
-            if (r == 0) { res.error = "Timeout (chunked)"; close(fd); return res; }
-        }
-    } else {
-        // Non-chunked: the rest of buf (from the header phase) belongs to the body.
-        // Important: adopt it even if the connection is already closed.
-        res.body += buf;
-        buf.clear();
-        if (hi.content_length >= 0) {
-            while ((long)res.body.size() < hi.content_length) {
-                int r = recv_some(fd, buf);
-                if (r < 0) {
-                    if ((long)res.body.size() < hi.content_length) {
-                        res.error = "Connection closed prematurely";
-                    }
-                    break;
-                }
-                if (r == 0) { res.error = "Timeout reading body"; close(fd); return res; }
-                res.body += buf;
-                buf.clear();
-            }
-            if ((long)res.body.size() > hi.content_length) {
-                res.body.resize((size_t)hi.content_length);
-            }
-        } else {
-            // read until connection end
-            for (;;) {
-                int r = recv_some(fd, buf);
-                if (r < 0) break;
-                if (r == 0) { res.error = "Timeout"; close(fd); return res; }
-                res.body += buf;
-                buf.clear();
-            }
-        }
-    }
-
-
-    close(fd);
+    bool no_body = (method == "HEAD") || hi.status == 204 || hi.status == 304;
+    read_body(fd, hi, no_body, buf, res.body, timeout_sec, aborted, res.error, kMaxBodyBytes);
     return res;
-}
+                        }
 
-bool http_sse(const std::string& url, const std::string& body,
-              const HttpHeaderList& extra_headers,
-              const std::function<bool()>& aborted,
-              const std::function<void(const std::string&)>& on_event,
-              std::string& err, long& status) {
-    status = 0;
-    err.clear();
-    std::string host, port, path;
-    if (!parse_url(url, host, port, path)) {
-        err = "Invalid URL (only http:// is supported): " + url;
-        return false;
-    }
-    int fd = tcp_connect(host, port, 30, err);
-    if (fd < 0) return false;
+                        bool http_sse(const std::string& url, const std::string& body,
+                                      const HttpHeaderList& extra_headers,
+                                      const HttpAbortFn& aborted,
+                                      const std::function<void(const std::string&)>& on_event,
+                                      std::string& err, long& status) {
+                            status = 0;
+                            err.clear();
+                            Url u;
+                            if (!parse_url(url, u)) {
+                                err = "Invalid URL (only http:// is supported): " + url;
+                                return false;
+                            }
+                            int fd = tcp_connect(u, kConnectTimeoutSec, aborted, err);
+                            if (fd < 0) return false;
+                            Fd guard(fd);
 
-    std::string req = "POST " + path + " HTTP/1.1\r\n"
-                    + "Host: " + host + ":" + port + "\r\n"
-                    + "User-Agent: llama-tui/1.0\r\n"
-                    + "Accept: text/event-stream\r\n"
-                    + "Content-Type: application/json\r\n";
-    for (const auto& h : extra_headers) {
-        req += h.name + ": " + h.value + "\r\n";
-    }
-    req += "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n";
-    req += body;
+                            // One overall deadline for headers + stream. Waiting for headers must be
+                            // allowed to take long: the server may not answer until the prompt has
+                            // been processed.
+                            const auto deadline = Clock::now() + std::chrono::seconds(kSseDeadlineSec);
 
-    if (!send_all(fd, req, err)) {
-        close(fd);
-        return false;
-    }
+                            std::string req = build_request("POST", u, body, extra_headers, "text/event-stream", true);
+                            if (!send_all(fd, req, deadline, aborted, err)) return false;
 
-    HeadInfo hi;
-    std::string buf;
-    if (!read_headers(fd, hi, buf, err)) {
-        close(fd);
-        return false;
-    }
-    status = hi.status;
-    if (hi.status < 200 || hi.status >= 300) {
-        // read error body on a best-effort basis. Short timeout: otherwise the
-        // 30s connect timeout would apply to every recv of the error body.
-        struct timeval tv;
-        tv.tv_sec = 2;
-        tv.tv_usec = 0;
-        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-        std::string body_buf;
-        for (int i = 0; i < 64; i++) {
-            int r = recv_some(fd, buf);
-            if (r < 0) break;
-            if (r == 0) break;
-            body_buf += buf;
-            buf.clear();
-        }
-        err = "HTTP " + std::to_string(hi.status) + (body_buf.empty() ? "" : ": " + body_buf);
-        close(fd);
-        return false;
-    }
+                            HeadInfo hi;
+                            std::string buf;
+                            if (!read_headers(fd, hi, buf, deadline, aborted, err)) return false;
+                            status = hi.status;
 
-    // shorter recv timeout so abort/deadline is checked regularly
-    struct timeval tv;
-    tv.tv_sec = 5;
-    tv.tv_usec = 0;
-    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+                            if (hi.status < 200 || hi.status >= 300) {
+                                // Error response: read the (usually small) body best-effort, including
+                                // what already arrived together with the headers. Short idle timeout.
+                                std::string eb, ignored;
+                                read_body(fd, hi, false, buf, eb, 2, aborted, ignored, 64 * 1024);
+                                if (eb.size() > 2000) eb.resize(2000);
+                                err = "HTTP " + std::to_string(hi.status) + (eb.empty() ? "" : ": " + eb);
+                                return false;
+                            }
 
-    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1800);
-    std::string dec;          // decoded bytes (after chunk decoding)
-    size_t chunk_left = 0;
-    int cstate = 0;           // chunk_decode state (0=header, 1=data, 2=CRLF)
-    bool chunked = hi.chunked;
-    bool stream_done = false;
+                            std::string dec;        // decoded bytes (after chunk decoding)
+                            size_t chunk_left = 0;
+                            int cstate = 0;         // chunk_decode state (0=header, 1=data, 2=CRLF)
+                            bool done = false;      // "[DONE]" seen
+                            bool chunk_end = false; // terminating chunk seen
+                            bool bad_chunk = false;
+                            bool got_data = false;  // at least one "data:" line seen
 
-    // chunk-decode buf (possibly leftover data from the header phase) and
-    // pass complete "data:" lines to on_event
-    auto flush_pending = [&](bool& done) {
-        if (chunked) {
-            if (chunk_decode(buf, dec, chunk_left, cstate)) {
-                chunked = false;
-                buf.clear();
-                done = true;
-            }
-        } else if (!buf.empty()) {
-            dec += buf;
-            buf.clear();
-        }
-        size_t start = 0;
-        while (true) {
-            size_t e = dec.find('\n', start);
-            if (e == std::string::npos) break;
-            std::string line = dec.substr(start, e - start);
-            if (!line.empty() && line.back() == '\r') line.pop_back();
-            start = e + 1;
-            if (line.compare(0, 5, "data:") == 0) {
-                std::string payload = line.substr(5);
-                if (!payload.empty() && payload[0] == ' ') payload.erase(0, 1);
-                if (payload == "[DONE]") {
-                    done = true;
-                    break;
-                }
-                on_event(payload);
-            }
-        }
-        dec.erase(0, start);
-    };
+                            // Hands complete "data:" lines in `dec` to on_event. With final_flush an
+                            // unterminated last line is processed as well.
+                            auto parse_lines = [&](bool final_flush) {
+                                if (final_flush && !dec.empty() && dec.back() != '\n') dec += '\n';
+                                size_t start = 0;
+                                while (!done) {
+                                    size_t e = dec.find('\n', start);
+                                    if (e == std::string::npos) break;
+                                    std::string line = dec.substr(start, e - start);
+                                    start = e + 1;
+                                    if (!line.empty() && line.back() == '\r') line.pop_back();
+                                    if (line.compare(0, 5, "data:") != 0) continue;
+                                    got_data = true;
+                                    std::string payload = line.substr(5);
+                                    if (!payload.empty() && payload[0] == ' ') payload.erase(0, 1);
+                                    if (payload == "[DONE]") {
+                                        done = true;
+                                        break;
+                                    }
+                                    on_event(payload);
+                                }
+                                dec.erase(0, start);
+                            };
 
-    while (!stream_done) {
-        if (aborted && aborted()) {
-            err = "aborted";
-            close(fd);
-            return false;
-        }
-        if (std::chrono::steady_clock::now() > deadline) {
-            err = "Stream timeout";
-            close(fd);
-            return false;
-        }
+                            // chunk-decode buf (incl. leftovers from the header phase), then parse lines
+                            auto pump = [&]() {
+                                if (hi.chunked) {
+                                    ChunkResult cr = chunk_decode(buf, dec, chunk_left, cstate);
+                                    if (cr == ChunkResult::Bad) bad_chunk = true;
+                                    if (cr == ChunkResult::Done) {
+                                        chunk_end = true;
+                                        buf.clear();
+                                    }
+                                } else if (!buf.empty()) {
+                                    dec += buf;
+                                    buf.clear();
+                                }
+                                parse_lines(chunk_end);
+                            };
 
-        // process available data first (incl. leftovers from the header phase)
-        flush_pending(stream_done);
-        if (stream_done) break;
-
-        int r = recv_some(fd, buf);
-        if (r < 0) {
-            flush_pending(stream_done);
-            if (stream_done) break;
-            err = "Connection closed";
-            close(fd);
-            return false;
-        }
-        if (r == 0) {
-            continue; // timeout: deadline/abort checked above, then continue
-        }
-    }
-
-    close(fd);
-    return true;
-}
+                            for (;;) {
+                                pump(); // process available data first (incl. leftovers from the header phase)
+                                if (bad_chunk) {
+                                    err = "Invalid chunked encoding";
+                                    return false;
+                                }
+                                if (done) return true;
+                                if (chunk_end) {
+                                    if (!got_data) {
+                                        err = "Empty response (no SSE data)";
+                                        return false;
+                                    }
+                                    return true;
+                                }
+                                Recv r = recv_wait(fd, buf, deadline, aborted);
+                                if (r == Recv::Data) continue;
+                                if (r == Recv::Closed && !hi.chunked) {
+                                    // close-delimited response: an orderly close is the end of the stream
+                                    pump();
+                                    parse_lines(true);
+                                    if (done || got_data) return true;
+                                    err = "Empty response (no SSE data)";
+                                    return false;
+                                }
+                                err = (r == Recv::Timeout) ? "Stream timeout" : recv_error(r, "stream");
+                                return false;
+                            }
+                                      }
