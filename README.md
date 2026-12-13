@@ -4,6 +4,13 @@ A lean TUI chat client for [llama.cpp](https://github.com/ggml-org/llama.cpp)'s
 `llama-server` – written in pure C++17 **without external dependencies**
 (only POSIX sockets, termios and ANSI escape codes).
 
+The project builds **two standalone static binaries** that share the same
+`http`/`json` libraries (no code duplication):
+
+- **`llama-tui`** – the TUI chat client (this README, below).
+- **`llama-stats`** – a read-only TUI dashboard for server status and
+  performance (see [llama-stats](#llama-stats-dashboard) below).
+
 ## Features
 
 - **Chat via OpenAI API**: `POST /v1/chat/completions` with SSE streaming
@@ -48,8 +55,8 @@ A lean TUI chat client for [llama.cpp](https://github.com/ggml-org/llama.cpp)'s
 ## Build
 
 ```sh
-make            # statically linked binary (default)
-make release    # static + stripped (smaller, ~420 KB)
+make            # both static binaries: llama-tui + llama-stats (default)
+make release    # static + stripped (smaller)
 make dynamic    # dynamically linked (for development only)
 ```
 
@@ -118,10 +125,18 @@ llama-server -m model.gguf --jinja --tools all
 ## Tests
 
 Without a real llama-server everything can be tested with mocks. The master
-runner builds the binaries, starts all helper servers and runs every suite:
+runner builds the binaries, starts all helper servers and runs every suite
+(chat client **and** dashboard):
 
 ```sh
 ./run_all_tests.sh
+```
+
+The dashboard suite can also be run on its own (it builds `llama-stats` and
+starts its own mock server):
+
+```sh
+sh test/run_stats_tests.sh
 ```
 
 Individual suites (start the servers first, see below):
@@ -158,15 +173,64 @@ For interactive use:
 LLAMA_TUI_URL=http://127.0.0.1:8099 ./llama-tui
 ```
 
+## llama-stats dashboard
+
+A lean, read-only **TUI dashboard** for `llama-server`, built from the same
+project and sharing the `http`/`json` libraries – its own standalone static
+binary. Unix philosophy: it does one thing – show what your server is doing –
+and gets out of the way. It never mutates server state; every output mode is
+pipe-friendly.
+
+Data sources: `GET /health`, `/props`, `/slots`, `/metrics` (requires the
+server's `--metrics`), `/lora-adapters`. Live token rates are computed from
+`/slots` samples, so they work without `--metrics`.
+
+```sh
+./llama-stats                            # TUI, default http://127.0.0.1:8080
+./llama-stats http://llama-cpp:8080      # URL as argument
+LLAMA_STATS_URL=http://host:8080 ./llama-stats
+LLAMA_STATS_API_KEY=*** ./llama-stats
+./llama-stats --help
+```
+
+Modes – the Unix part:
+
+| Mode                        | Behavior                                              |
+|-----------------------------|-------------------------------------------------------|
+| *(default on a TTY)*        | full-screen TUI, polls every `--interval` seconds     |
+| `--plain`                   | one plain-text snapshot, then exit                    |
+| `--json`                    | one JSON snapshot, then exit (pipe into `jq`)         |
+| `--watch`                   | plain-text snapshots every `--interval` (like `watch`) |
+| *stdout not a TTY, no flag* | automatically behaves like `--plain`                  |
+
+```sh
+llama-stats --json | jq '.derived.live_tps'          # current generation rate
+llama-stats --plain | grep throughput                # one-liner check
+watch -n 2 llama-stats --plain --no-color            # classic watch loop
+```
+
+Options: `URL`/`--url`, `--interval S` (default 1.0), `--window S` (sliding
+window for live rates, default 3.0), `--timeout S` (default 5), `--api-key
+KEY`, `--no-color`. Exit status: `0` reachable, `1` unreachable, `2` usage
+error. Keys in the TUI: `q`/Ctrl-C quit, `r` refresh, `p` pause, `h`/`?` help.
+
 ## Structure
 
 ```
-src/json.hpp   minimal JSON parser/serializer (header-only)
-src/http.hpp   HTTP/1.1 client over sockets (incl. chunked + SSE)
+src/json.hpp      minimal JSON parser/serializer (header-only) - shared
+src/http.hpp      HTTP/1.1 client over sockets (incl. chunked + SSE) - shared
 src/http.cpp
-src/main.cpp   TUI (rendering, input, chat/tool logic)
-test/          mock server and tests
+src/main.cpp      llama-tui: TUI (rendering, input, chat/tool logic)
+src/stats_main.cpp llama-stats: dashboard entry point
+src/prom.cpp/hpp  Prometheus text-format parser (llama-stats)
+src/stats.cpp/hpp server/slot state collection (llama-stats)
+src/render.cpp/hpp dashboard rendering (llama-stats)
+src/tui.cpp/hpp   dashboard TUI loop (llama-stats)
+test/             mock servers and tests
 ```
+
+The `http`/`json` libraries exist exactly once and are linked into both
+binaries.
 
 ## Notes
 

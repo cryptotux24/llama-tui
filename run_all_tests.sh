@@ -43,6 +43,10 @@ run test/tui_idle_silence_test.py
 run test/tui_set_test.py
 
 echo
+echo "=== llama-stats dashboard (builds + own mock server) ==="
+sh test/run_stats_tests.sh || FAIL=1
+
+echo
 echo "=== streaming speed (render rate while 241 tok/s stream) ==="
 python3 test/stress_pty_test.py 8098 1500 ./llama-tui-dynamic
 

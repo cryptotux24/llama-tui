@@ -1,3 +1,6 @@
 llama-tui
 llama-tui-dynamic
+llama-stats
+llama-stats-dynamic
 *.o
+__pycache__/
