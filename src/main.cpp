@@ -915,12 +915,15 @@ static void tool_prompt_enter(const std::string& value) {
     }
 }
 
-// /tools                 -> list the MCP servers with their tool counts.
+// /tools                 -> list the built-in tools (the ones the llama.cpp
+//                           server offers without an MCP server, e.g.
+//                           read_file, edit_file, exec_shell_command), then
+//                           the MCP servers with their tool counts.
 // /tools <server>        -> list all tools of that MCP server.
 // /tools <server> <tool> -> call the tool directly: the parameter schema is
 //                           handed to the UI thread, which asks for one value
 //                           per parameter, then executes via POST /tools.
-// Tools without an "mcp_server" field are collected under "built-in".
+// Tools without an "mcp_server" field are the built-in ones.
 static void job_tools(const std::string& server, const std::string& tool) {
     HttpResult r = http_request(get_url() + "/tools", "GET", "", auth_headers(), g_http_timeout, is_aborted);
     if (!r.ok()) {
@@ -946,15 +949,22 @@ static void job_tools(const std::string& server, const std::string& tool) {
         }
 
         if (server.empty()) {
+            // Built-in tools first (the tools llama-server offers without any
+            // MCP server), then the MCP servers with their tool counts.
+            if (!builtin.empty()) {
+                push_line("built-in (" + tool_count_label(builtin.size()) + "):", 33, true);
+                int tw, th;
+                get_size(tw, th);
+                // Same minimum as render(), so the pre-wrapped lines are not
+                // re-wrapped.
+                const size_t w = (size_t)std::max(tw, 10);
+                for (const mj::Value* e : builtin) push_tool_entry(*e, w);
+            }
             push_line("MCP servers (" + std::to_string(servers.size()) + "):", 33, true);
             if (servers.empty()) push_line("  (none)", 90);
             for (const auto& g : servers) {
                 push_line("  " + g.first + " (" + tool_count_label(g.second.size()) + ")" +
                           "  -  /tools " + g.first, 36);
-            }
-            if (!builtin.empty()) {
-                push_line("built-in (" + tool_count_label(builtin.size()) + ")" +
-                          "  -  /tools built-in", 36);
             }
             return;
         }

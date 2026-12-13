@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Regression test for the /tools drill-down and its formatting.
 
-/tools            lists the MCP servers with their tool counts (built-in
-                  tools, if any, under "built-in").
+/tools            lists the built-in tools first (the tools llama-server
+                  offers without an MCP server), then the MCP servers with
+                  their tool counts.
 /tools <server>   lists the tools of that MCP server.
 
 Formatting of the tool entries: long descriptions must be cut to at most 2
@@ -43,8 +44,9 @@ def pump(d):
                 return
 
 pump(1.0)
-os.write(fd, b"/tools\n")             # -> list the sources
+os.write(fd, b"/tools\n")             # -> built-in tools, then MCP servers
 pump(1.2)
+top_out = list(out)                   # snapshot of the top-level listing
 os.write(fd, b"/tools lightpanda\n")  # -> the MCP server's tools
 pump(1.2)
 os.write(fd, b"/tools built-in\n")    # -> the built-in tools
@@ -65,11 +67,19 @@ from tui_screen import screen_lines
 # whether the TUI redraws the whole screen every frame or only changed rows.
 text = "".join(out)
 clean = "\n".join(screen_lines(text, 30, 100))
+top_clean = "\n".join(screen_lines("".join(top_out), 30, 100))
 
 checks = {
     "server list header": "MCP servers (1):" in clean,
     "mcp server listed with count": "lightpanda (2 tools)" in clean,
     "built-in tools listed with count": "built-in (2 tools)" in clean,
+    # Top-level listing: built-in tools first, then the MCP servers.
+    "top level: built-in header": "built-in (2 tools):" in top_clean,
+    "top level: built-in tools listed by name":
+        "get_time [server]" in top_clean and "no_desc [server]" in top_clean,
+    "top level: built-in before MCP servers":
+        top_clean.find("built-in") < top_clean.find("MCP servers"),
+    "top level: mcp server listed with count": "lightpanda (2 tools)" in top_clean,
     "mcp tools listed after drill-down": "lightpanda_goto [mcp]" in clean,
     "short description shown in full": "Return the current server time." in clean,
     "long description ellipsised": "\u2026" in clean,

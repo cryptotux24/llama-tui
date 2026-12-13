@@ -19,8 +19,10 @@ A lean TUI chat client for [llama.cpp](https://github.com/ggml-org/llama.cpp)'s
 - **Activity indicator**: while the LLM is working, the bottom stats line
   shows an animated spinner ("⠋ working") next to the performance stats –
   also while waiting for the first token.
-- **Direct tool calls**: `/tools` lists the MCP servers with their tool
-  counts, `/tools <server>` lists a server's tools, and `/tools <server>
+- **Direct tool calls**: `/tools` lists the built-in tools (the ones the
+  llama.cpp server offers without an MCP server, e.g. `read_file`,
+  `edit_file`, `exec_shell_command`), then the MCP servers with their tool
+  counts; `/tools <server>` lists a server's tools, and `/tools <server>
   <tool>` calls a tool directly – the client asks for one value per parameter
   (values are parsed as JSON when possible, otherwise taken as strings;
   `CTRL+C` cancels).
@@ -104,7 +106,7 @@ llama-server -m model.gguf --jinja --tools all
 | `DEL`                | delete codepoint at cursor                    |
 | `PGUP` / `PGDN`      | scroll the chat back/forward                  |
 | `/help`              | show help                                     |
-| `/tools`             | list the MCP servers with their tool counts   |
+| `/tools`             | list built-in tools, then the MCP servers with their tool counts |
 | `/tools <server>`    | list all tools of that MCP server             |
 | `/tools <server> <tool>` | call a tool directly; the client asks for the parameter values |
 | `/props`             | show server properties                        |
