@@ -82,11 +82,8 @@ struct Snapshot {
     double live_tps = 0.0;       // generation rate over the sliding window
     bool has_live = false;       // at least two samples in the window
 
-    // Uptime. If the server reports its own uptime (e.g. in /props), that
-    // value is used; otherwise the tool uptime (exact, seconds since this
-    // process started) is shown. No estimates.
-    double tool_uptime = 0.0;    // seconds since llama-stats started
-    double server_uptime = -1.0; // server-reported uptime, -1 when not provided
+    // Tool uptime: exact, seconds since this process started. No estimates.
+    double tool_uptime = 0.0;
 
     // Machine-readable merge of everything (for --json)
     mj::Value to_json(const std::string& server) const;

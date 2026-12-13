@@ -228,11 +228,9 @@ change, so they are fetched once and cached; every poll only hits `/health`,
 `/slots` and `/metrics`. Live token rates are computed from `/slots` samples,
 so they work without `--metrics`.
 
-Uptime: if the server reports its own uptime, the dashboard shows that value;
-otherwise it shows the **tool uptime** (exact - seconds since `llama-stats`
-started). No estimates. Both are in the SERVER section and in the JSON
-snapshot (`uptime.tool_sec`, `uptime.server_sec` - the latter is null when
-the server does not provide an uptime).
+Uptime: the **tool uptime** (exact - seconds since `llama-stats` started).
+No estimates. Shown in the SERVER section and in the JSON snapshot
+(`uptime.tool_sec`).
 
 ```sh
 ./llama-stats                            # TUI, default http://127.0.0.1:8080

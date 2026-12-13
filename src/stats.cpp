@@ -74,8 +74,7 @@ Snapshot Collector::collect() {
     }
 
     // --- uptime ----------------------------------------------------------
-    // The tool uptime is exact. The server uptime is only shown when the
-    // server reports one itself (parsed from /props below) - no estimates.
+    // Exact: seconds since this process started. No estimates.
     s.tool_uptime = now - start_;
 
     // --- /props (fetched once, then cached - it rarely changes) ----------
@@ -117,19 +116,6 @@ Snapshot Collector::collect() {
         s.is_sleeping = cached_is_sleeping_;
         s.total_slots = cached_total_slots_;
         s.n_ctx = cached_n_ctx_;
-    }
-
-    // Server-reported uptime: use it when the server provides one; otherwise
-    // the tool uptime is shown instead (no estimates).
-    if (s.has_props) {
-        for (const char* key : {"uptime", "uptime_seconds", "server_uptime"}) {
-            if (const mj::Value* u = s.raw_props.find(key)) {
-                if (u->is_number() && u->as_number() >= 0.0) {
-                    s.server_uptime = u->as_number();
-                    break;
-                }
-            }
-        }
     }
 
     // --- /slots ---------------------------------------------------------
@@ -321,8 +307,6 @@ mj::Value Snapshot::to_json(const std::string& server) const {
 
     mj::Value uptime = mj::Value::mkObj();
     uptime["tool_sec"] = mj::Value::mkNum(tool_uptime);
-    // server-reported uptime; null when the server does not provide one
-    uptime["server_sec"] = server_uptime >= 0.0 ? mj::Value::mkNum(server_uptime) : mj::Value();
     root["uptime"] = uptime;
 
     if (has_lora) {
