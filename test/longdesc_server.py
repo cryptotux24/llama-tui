@@ -2,9 +2,10 @@
 """Mock with long tool descriptions, to verify /tools formatting (max 2 lines,
 ellipsised, hanging indent)."""
 import json
+import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-PORT = 8092
+PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 8092
 
 LONG_DESC = ("Dismiss the cookie consent banner on the current page: the browser "
              "offers the banner's own controls to a decision model (Gemini Decisions "

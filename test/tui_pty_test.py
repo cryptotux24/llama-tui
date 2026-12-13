@@ -1,93 +1,61 @@
 #!/usr/bin/env python3
-"""Startet llama-tui in einem pty, sendet Tasten und prüft die Ausgabe."""
-import os
-import pty
+"""Startet llama-tui in einem pty, sendet Tasten und prueft die Ausgabe.
+
+Basic chat, tool-call flow, props, stream-derived turn stats and input
+editing (cursor movement, insert at cursor, DEL).
+"""
 import sys
-import time
-import fcntl
-import struct
-import termios
-import select
 
-cols, rows = 100, 30
-pid, fd = pty.fork()
-if pid == 0:
-    os.environ["LLAMA_TUI_URL"] = "http://127.0.0.1:8099"
-    os.environ["TERM"] = "xterm-256color"
-    os.environ["LINES"] = str(rows)
-    os.environ["COLUMNS"] = str(cols)
-    os.execv("./llama-tui", ["./llama-tui"])
+from framework import Checks, Server, TuiApp
 
-fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+COLS, ROWS = 100, 30
 
-def pump(duration):
-    end = time.time() + duration
-    while time.time() < end:
-        r, _, _ = select.select([fd], [], [], 0.05)
-        if r:
-            try:
-                data = os.read(fd, 65536)
-                if not data:
-                    return
-                out.append(data.decode("utf-8", "replace"))
-            except OSError:
-                return
 
-out = []
-pump(0.7)                      # Start + Verbindung
-os.write(fd, b"/tools\n")      # Tools anzeigen
-pump(0.5)
-os.write(fd, b"/props\n")      # Props anzeigen
-pump(0.5)
-os.write(fd, b"Hallo\n")       # Chat-Nachricht (Tool-Call-Flow)
-pump(1.5)
-# Editieren der Eingabezeile: Tippen, Cursormovement, Einfuegen, DEL
-os.write(fd, b"abc")           # tippen -> "abc"
-pump(0.3)
-os.write(fd, b"\x1b[D")        # Pfeil links: Cursor eins nach links
-pump(0.2)
-os.write(fd, b"X")             # Einfuegen an Cursorposition -> "abXc"
-pump(0.3)
-os.write(fd, b"\x01")          # Ctrl+A: Cursor zum Anfang
-pump(0.2)
-os.write(fd, b"Z")             # -> "ZabXc"
-pump(0.3)
-os.write(fd, b"\x1b[C\x1b[C")  # Pfeil rechts x2: Cursor vor das X
-pump(0.2)
-os.write(fd, b"\x1b[3~")       # DEL: Codepoint an Cursor loeschen -> "Zabc"
-pump(0.3)
-os.write(fd, b"/quit\n")       # Beenden
-pump(0.7)
+def main() -> int:
+    checks = Checks()
+    with Server("mock_server.py") as url:
+        with TuiApp("llama-tui", url=url, cols=COLS, rows=ROWS) as tui:
+            tui.pump(0.7)                  # startup + connection
+            tui.send_line("/tools")        # show tools
+            tui.pump(0.5)
+            tui.send_line("/props")        # show props
+            tui.pump(0.5)
+            tui.send_line("Hallo")         # chat message (tool-call flow)
+            tui.pump(1.5)
+            # Edit the input line: type, move the cursor, insert, DEL.
+            tui.send("abc")                # type -> "abc"
+            tui.pump(0.3)
+            tui.send("\x1b[D")             # left arrow: cursor one to the left
+            tui.pump(0.2)
+            tui.send("X")                  # insert at cursor -> "abXc"
+            tui.pump(0.3)
+            tui.send("\x01")               # CTRL+A: cursor to the start
+            tui.pump(0.2)
+            tui.send("Z")                  # -> "ZabXc"
+            tui.pump(0.3)
+            tui.send("\x1b[C\x1b[C")       # right arrow x2: cursor before the X
+            tui.pump(0.2)
+            tui.send("\x1b[3~")            # DEL: delete codepoint at cursor -> "Zabc"
+            tui.pump(0.3)
 
-try:
-    pid_done, status = os.waitpid(pid, os.WNOHANG)
-    if not pid_done:
-        os.write(fd, b"/quit\n")  # Ctrl+C only aborts now; /quit exits
-        pump(0.5)
-        pid_done, status = os.waitpid(pid, 0)
-except ChildProcessError:
-    pass
+        text = tui.text
+        checks.expect_in("Title", "llama-tui", text)
+        checks.expect_in("Connected", "Connected", text)
+        checks.expect_in("Tools shown", "MCP servers", text)
+        checks.expect_in("Tools shown (built-in)", "built-in (2 tools)", text)
+        checks.expect_in("Props shown", "mock-model-Q4_K_M.gguf", text)
+        # Stream-derived turn stats on the perf bar (usage + timings, no /metrics)
+        checks.expect_in("Turn stats shown", "last: 5 tok", text)
+        checks.expect_in("Turn stats shown (rate)", "50.0 t/s", text)
+        checks.expect_in("Turn stats shown (prompt)", "prompt 24", text)
+        checks.expect_in("Tool call executed", "Tool call", text)
+        checks.expect_in("Tool result", "server time", text)
+        checks.expect_in("Answer received", "now", text)
+        checks.expect_in("Insert at cursor", "abXc", text)
+        checks.expect_in("CTRL+A + insert", "ZabXc", text)
+        checks.expect_in("DEL at cursor", "Zabc", text)
+    return checks.summary()
 
-text = "".join(out)
-os.close(fd)
 
-checks = {
-    "Title": "llama-tui" in text,
-    "Connected": "Connected" in text,
-    "Tools shown": "MCP servers" in text and "built-in (2 tools)" in text,
-    "Props shown": "mock-model-Q4_K_M.gguf" in text,
-    # Stream-derived turn stats on the perf bar (usage + timings, no /metrics)
-    "Turn stats shown": "last: 5 tok" in text and "50.0 t/s" in text and "prompt 24" in text,
-    "Tool call executed": "Tool call" in text,
-    "Tool result": "server time" in text,
-    "Answer received": "now" in text,
-    "Insert at cursor": "abXc" in text,
-    "Ctrl+A + insert": "ZabXc" in text,
-    "DEL at cursor": "Zabc" in text,
-}
-ok = True
-for name, passed in checks.items():
-    print(("PASS " if passed else "FAIL ") + name)
-    ok = ok and passed
-print("exit-status:", status)
-sys.exit(0 if ok else 1)
+if __name__ == "__main__":
+    sys.exit(main())

@@ -3,9 +3,10 @@
 long responses. Used to verify trim_history_if_needed() keeps the history
 well-formed on long agentic sessions."""
 import json
+import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-PORT = 8096
+PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 8096
 N_CTX = 100
 PROMPT_N = 95          # > 80% of n_ctx -> triggers the trim check
 REPLY = "x" * 300      # long enough that the char budget forces a cut

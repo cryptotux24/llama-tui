@@ -6,9 +6,10 @@ POST /tools answers with "ok: <tool> <params-json>" so the test can verify
 which parameters the client collected and sent.
 """
 import json
+import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-PORT = 8091
+PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 8091
 
 TOOLS = [
     {"tool": "lightpanda_goto", "type": "mcp", "mcp_server": "lightpanda",

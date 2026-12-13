@@ -7,6 +7,7 @@ Verhalten: Erste Anfrage -> Tool-Call (get_time); danach -> finale Antwort.
 Kein /metrics-Endpoint: llama-tui darf keine /metrics-Abhaengigkeit haben.
 """
 import json
+import sys
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -144,6 +145,7 @@ class Handler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
-    server = ThreadingHTTPServer(("127.0.0.1", 8099), Handler)
-    print("mock llama-server auf http://127.0.0.1:8099")
+    port = int(sys.argv[1]) if len(sys.argv) > 1 else 8099
+    server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    print(f"mock llama-server auf http://127.0.0.1:{port}")
     server.serve_forever()

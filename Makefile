@@ -53,4 +53,10 @@ dynamic: llama-tui-dynamic llama-stats-dynamic
 clean:
 	rm -f llama-tui llama-tui-dynamic llama-stats llama-stats-dynamic
 
-.PHONY: all release dynamic clean
+# Run the whole test suite (builds first, then every suite; see
+# test/run_tests.py). Each suite is self-contained - it starts the mock
+# servers it needs on free ports.
+test:
+	python3 test/run_tests.py
+
+.PHONY: all release dynamic clean test

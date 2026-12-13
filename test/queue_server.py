@@ -11,6 +11,7 @@ message, so tests can verify that each queued prompt ran in a fresh
 context (exactly one message per request).
 """
 import json
+import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -97,6 +98,7 @@ class Handler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
-    server = ThreadingHTTPServer(("127.0.0.1", 8090), Handler)
-    print("queue mock llama-server on http://127.0.0.1:8090")
+    port = int(sys.argv[1]) if len(sys.argv) > 1 else 8090
+    server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    print(f"queue mock llama-server on http://127.0.0.1:{port}")
     server.serve_forever()

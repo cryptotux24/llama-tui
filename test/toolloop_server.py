@@ -2,9 +2,10 @@
 """Mock that ALWAYS answers with a tool call, so the client keeps looping
 until it hits the tool-round limit. Used to verify LLAMA_TUI_MAX_TOOL_ROUNDS."""
 import json
+import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-PORT = 8095
+PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 8095
 
 TOOLS = [{
     "tool": "tick",

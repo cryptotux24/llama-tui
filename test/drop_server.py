@@ -3,10 +3,11 @@
 Used to verify the client reports the error and stays usable."""
 import json
 import socket
+import sys
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-PORT = 8094
+PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 8094
 
 
 class Handler(BaseHTTPRequestHandler):

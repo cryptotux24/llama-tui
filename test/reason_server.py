@@ -3,10 +3,11 @@
 answer FAST. This is the case that made the old cumulative-average display
 creep upward. Used to verify the sliding-window rate tracks the present speed."""
 import json
+import sys
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-PORT = 8093
+PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 8093
 REASON_TOKS = 60      # reasoning tokens
 REASON_DELAY = 0.033  # ~30 tok/s while "thinking"
 CONTENT_TOKS = 500    # answer tokens

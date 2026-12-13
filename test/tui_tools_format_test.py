@@ -10,86 +10,57 @@ Formatting of the tool entries: long descriptions must be cut to at most 2
 lines and ellipsised, short ones shown in full, and tools without a
 description must not show a dangling " - ".
 """
-import os
-import pty
-import sys
-import time
-import fcntl
-import struct
-import termios
-import select
-
-PORT = "8092"
-TAIL_PHRASE = "Otherwise needs TYPESAFE_API_KEY"  # end of the long description
-
-pid, fd = pty.fork()
-if pid == 0:
-    os.environ["LLAMA_TUI_URL"] = "http://127.0.0.1:%s" % PORT
-    os.environ["TERM"] = "xterm-256color"
-    os.execv("./llama-tui-dynamic", ["./llama-tui-dynamic"])
-fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 0, 0))
-
-out = []
-def pump(d):
-    end = time.time() + d
-    while time.time() < end:
-        r, _, _ = select.select([fd], [], [], 0.02)
-        if r:
-            try:
-                data = os.read(fd, 1 << 20)
-                if not data:
-                    return
-                out.append(data.decode("utf-8", "replace"))
-            except OSError:
-                return
-
-pump(1.0)
-os.write(fd, b"/tools\n")             # -> built-in tools, then MCP servers
-pump(1.2)
-top_out = list(out)                   # snapshot of the top-level listing
-os.write(fd, b"/tools lightpanda\n")  # -> the MCP server's tools
-pump(1.2)
-os.write(fd, b"/tools built-in\n")    # -> the built-in tools
-pump(1.2)
-os.write(fd, b"/quit\n")  # Ctrl+C only aborts now; /quit exits
-pump(0.5)
-try:
-    os.waitpid(pid, os.WNOHANG)
-except ChildProcessError:
-    pass
-os.close(fd)
-
 import re
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import sys
+
+from framework import Checks, Server, TuiApp
 from tui_screen import screen_lines
 
-# Reconstruct the final screen from the output stream: works regardless of
-# whether the TUI redraws the whole screen every frame or only changed rows.
-text = "".join(out)
-clean = "\n".join(screen_lines(text, 30, 100))
-top_clean = "\n".join(screen_lines("".join(top_out), 30, 100))
+COLS, ROWS = 100, 30
+TAIL_PHRASE = "Otherwise needs TYPESAFE_API_KEY"  # end of the long description
 
-checks = {
-    "server list header": "MCP servers (1):" in clean,
-    "mcp server listed with count": "lightpanda (2 tools)" in clean,
-    "built-in tools listed with count": "built-in (2 tools)" in clean,
-    # Top-level listing: built-in tools first, then the MCP servers.
-    "top level: built-in header": "built-in (2 tools):" in top_clean,
-    "top level: built-in tools listed by name":
-        "get_time [server]" in top_clean and "no_desc [server]" in top_clean,
-    "top level: built-in before MCP servers":
-        top_clean.find("built-in") < top_clean.find("MCP servers"),
-    "top level: mcp server listed with count": "lightpanda (2 tools)" in top_clean,
-    "mcp tools listed after drill-down": "lightpanda_goto [mcp]" in clean,
-    "short description shown in full": "Return the current server time." in clean,
-    "long description ellipsised": "\u2026" in clean,
-    "long description tail cut off": TAIL_PHRASE not in clean,
-    "tool without description has no dangling dash":
-        re.search(r"no_desc \[server\]\s*$", clean, re.M) is not None,
-}
 
-ok = True
-for name, passed in checks.items():
-    print(("PASS " if passed else "FAIL ") + name)
-    ok = ok and passed
-sys.exit(0 if ok else 1)
+def main() -> int:
+    checks = Checks()
+    with Server("longdesc_server.py") as url:
+        with TuiApp("llama-tui-dynamic", url=url, cols=COLS, rows=ROWS) as tui:
+            tui.pump(1.0)
+            tui.send_line("/tools")             # -> built-in tools, then MCP servers
+            tui.pump(1.2)
+            top_mark = tui.mark()               # snapshot of the top-level listing
+            tui.send_line("/tools lightpanda")  # -> the MCP server's tools
+            tui.pump(1.2)
+            tui.send_line("/tools built-in")    # -> the built-in tools
+            tui.pump(1.2)
+
+        # Reconstruct the screens from the output stream: works regardless of
+        # whether the TUI redraws the whole screen every frame or only rows.
+        clean = tui.screen_text()
+        top_clean = "\n".join(screen_lines(tui.text_upto(top_mark), ROWS, COLS))
+
+        checks.expect_in("server list header", "MCP servers (1):", clean)
+        checks.expect_in("mcp server listed with count", "lightpanda (2 tools)", clean)
+        checks.expect_in("built-in tools listed with count", "built-in (2 tools)", clean)
+        # Top-level listing: built-in tools first, then the MCP servers.
+        checks.expect_in("top level: built-in header", "built-in (2 tools):", top_clean)
+        checks.expect_in("top level: built-in tools listed by name",
+                         "get_time [server]", top_clean)
+        checks.expect_in("top level: built-in tools listed by name",
+                         "no_desc [server]", top_clean)
+        checks.check("top level: built-in before MCP servers",
+                     top_clean.find("built-in") < top_clean.find("MCP servers"))
+        checks.expect_in("top level: mcp server listed with count",
+                         "lightpanda (2 tools)", top_clean)
+        checks.expect_in("mcp tools listed after drill-down",
+                         "lightpanda_goto [mcp]", clean)
+        checks.expect_in("short description shown in full",
+                         "Return the current server time.", clean)
+        checks.expect_in("long description ellipsised", "\u2026", clean)
+        checks.expect_not_in("long description tail cut off", TAIL_PHRASE, clean)
+        checks.check("tool without description has no dangling dash",
+                     re.search(r"no_desc \[server\]\s*$", clean, re.M) is not None)
+    return checks.summary()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

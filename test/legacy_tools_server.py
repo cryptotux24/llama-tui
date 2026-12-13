@@ -5,9 +5,10 @@
 (derived from the name prefix) instead of dumping them into "built-in".
 """
 import json
+import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-PORT = 8100
+PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 8100
 
 TOOLS = [
     # built-in server tools (no type "mcp", no mcp_server)

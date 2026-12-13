@@ -132,22 +132,28 @@ llama-server -m model.gguf --jinja --tools all
 
 ## Tests
 
-Without a real llama-server everything can be tested with mocks. The master
-runner builds the binaries, starts all helper servers and runs every suite
-(chat client **and** dashboard):
+Without a real llama-server everything can be tested with mocks. The whole
+suite runs with a single command - it builds the binaries and runs every
+suite (chat client **and** dashboard):
 
 ```sh
-./run_all_tests.sh
+make test
 ```
 
-The dashboard suite can also be run on its own (it builds `llama-stats` and
-starts its own mock server):
+Each suite is **self-contained**: it starts the mock servers it needs on
+free ports (via `framework.Server`) and tears them down afterwards, so there
+is no global server management and no fixed-port juggling. Suites run as
+separate processes (isolation) and exit non-zero when a check fails.
 
-```sh
-sh test/run_stats_tests.sh
-```
+The shared test framework lives in `test/framework.py`:
 
-Individual suites (start the servers first, see below):
+- `Server` - runs a mock server script on a free port, waits until it is up
+  (context manager, terminates it on exit).
+- `TuiApp` - runs a TUI binary in a pty: `send()`/`send_line()`/`send_key()`,
+  `pump()`, `text`/`screen()`, `wait_for()`, `resize()`, and clean-up on exit.
+- `Checks` - collects pass/fail results and prints a summary.
+
+Individual suites (run them directly, or via `make test`):
 
 | Suite | Covers |
 |-------|--------|
@@ -160,24 +166,21 @@ Individual suites (start the servers first, see below):
 | `test/tui_tools_format_test.py` | `/tools` output: descriptions cut to 2 lines, ellipsised, no dangling dash |
 | `test/tui_tools_call_test.py` | `/tools` grouping (servers → tools) and direct tool calls with parameter prompts |
 | `test/tui_tools_legacy_test.py` | `/tools` on older llama.cpp builds without the `mcp_server` field (servers derived from `<server>_<tool>` names) |
-| `test/stress_pty_test.py`     | measures the render rate while streaming (needs `stress_server.py`) |
+| `test/tui_idle_silence_test.py` | idle rewrites no screen rows (selection-safe); busy streams do |
+| `test/tui_set_test.py`        | `/set NAME=value`: confirmation, listing, prefix/case tolerance, validation |
+| `test/tui_queue_test.py`      | `/run` prompt queue: fresh contexts, `/queue`, `/queue rm`, CTRL+C, `/clear` |
+| `test/smoke_test.py`          | llama-stats CLI modes (`--plain`/`--json`/`--watch`), exit codes, edge cases |
+| `test/live_stats_test.py`     | llama-stats live rate and `/slots` parsing (array + object `next_token`) |
+| `test/tui_layout_test.py`     | llama-stats TUI layout: no wrapping, sections, centered help box |
+| `test/pty_test.py`            | llama-stats TUI in a pty: alternate screen, keys, clean exit |
+| `test/stress_pty_test.py`     | measures the render rate while streaming (informational) |
 
-Helper servers (started by `run_all_tests.sh`):
-
-```sh
-python3 test/mock_server.py     &   # general-purpose mock on :8099
-python3 test/stress_server.py 8098 1500 4 &   # fast streamer on :8098
-python3 test/trim_server.py     &   # tiny n_ctx -> forces context trimming (:8096)
-python3 test/toolloop_server.py &   # always returns a tool call (:8095)
-python3 test/drop_server.py     &   # drops the connection mid-stream (:8094)
-python3 test/reason_server.py   &   # slow reasoning -> fast answer (:8093)
-python3 test/longdesc_server.py &   # long tool descriptions (:8092)
-python3 test/toolcall_server.py &   # MCP tools for direct-call testing (:8091)
-```
-
-For interactive use:
+The mock servers (`test/*_server.py`) each take an optional port argument and
+default to a fixed port, so they can also be started by hand for interactive
+use:
 
 ```sh
+python3 test/mock_server.py 8099 &          # general-purpose mock
 LLAMA_TUI_URL=http://127.0.0.1:8099 ./llama-tui
 ```
 
