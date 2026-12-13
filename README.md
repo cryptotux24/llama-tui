@@ -22,9 +22,10 @@ A lean TUI chat client for [llama.cpp](https://github.com/ggml-org/llama.cpp)'s
   - while generating: the *current* tokens/s over a sliding ~1 s window
     (`live: …`) – it tracks the present speed, so it does not creep up when
     the server's rate changes (warm-up, reasoning → content transition),
-  - while idle: engine-wide throughput from `/metrics` (`engine: …`),
-  - after a completion: `prompt_per_second`, `predicted_per_second`, token
-    counts and `ms/tok` from the `timings` object.
+  - after a turn: a summary of the turn's stream counters (`last: N tok ·
+    X t/s · prompt P tok @ Y t/s`) from the `usage` chunk (`stream_options:
+    include_usage`) and the `timings` object. All stats come from the
+    OpenAI stream itself – no `/metrics` endpoint needed.
 - **Scrollback buffer**: `PGUP`/`PGDN` scroll through the whole chat history;
   the buffer is bounded (`LLAMA_TUI_SCROLLBACK`, default 50000 lines) so long
   sessions do not grow without bound.
@@ -32,10 +33,9 @@ A lean TUI chat client for [llama.cpp](https://github.com/ggml-org/llama.cpp)'s
   request used > 80% of `n_ctx`), old messages are dropped automatically
   (system prompt and recent messages are kept) so sessions can run for hours.
 - **Performance display**:
-  - `/metrics` (Prometheus): engine-wide data (prompt/decode tokens,
-    throughput, active requests, context high-water) – if the server was
-    started with `--metrics`.
   - `/props`: model path, build info, slots, `n_ctx`.
+  - Throughput stats come exclusively from the OpenAI stream (`usage` and
+    `timings` chunks) – the server does not need `--metrics`.
 
 ## Build
 
@@ -69,7 +69,7 @@ LLAMA_TUI_API_KEY=*** ./llama-tui      # if llama-server runs with an API key
 |-----------------------------|---------|----------------------------------------|
 | `LLAMA_TUI_URL`             | `http://127.0.0.1:8080` | server URL (CLI argument overrides) |
 | `LLAMA_TUI_API_KEY`         | –       | bearer token                           |
-| `LLAMA_TUI_HTTP_TIMEOUT`    | `10`    | info fetch timeout in s (`/props`, `/v1/models`, `/tools`, `/metrics`) |
+| `LLAMA_TUI_HTTP_TIMEOUT`    | `10`    | info fetch timeout in s (`/props`, `/v1/models`, `/tools`) |
 | `LLAMA_TUI_TOOL_TIMEOUT`    | `120`   | tool execution timeout in s (`POST /tools`) |
 | `LLAMA_TUI_MAX_TOOL_ROUNDS` | `50`    | tool-call rounds per chat turn         |
 | `LLAMA_TUI_CONNECT_TIMEOUT` | `30`    | TCP connect timeout in s               |
@@ -80,7 +80,7 @@ The server must be started with `--jinja` (for tool calls) and optionally
 `--tools all`, e.g.:
 
 ```sh
-llama-server -m model.gguf --jinja --tools all --metrics
+llama-server -m model.gguf --jinja --tools all
 ```
 
 ## Usage
@@ -100,7 +100,6 @@ llama-server -m model.gguf --jinja --tools all --metrics
 | `/help`              | show help                                     |
 | `/tools`             | show available server tools                   |
 | `/props`             | show server properties                        |
-| `/metrics`           | show engine metrics (needs `--metrics`)       |
 | `/connect`           | (re)connect to the llama.cpp server           |
 | `/connect <url>`     | (re)connect to a different server, e.g. `/connect http://host:8080` (a bare `host:port` gets `http://` prepended) |
 | `/clear`             | delete chat history                           |
@@ -119,7 +118,7 @@ Individual suites (start the servers first, see below):
 
 | Suite | Covers |
 |-------|--------|
-| `test/tui_pty_test.py`        | basic chat, tools, props/metrics, input editing |
+| `test/tui_pty_test.py`        | basic chat, tools, props, stream stats, input editing |
 | `test/tui_overflow_test.py`   | input/history visible when the chat overflows the screen |
 | `test/tui_features_test.py`   | `/connect <url>`, activity spinner, live/engine perf stats, scrollback |
 | `test/tui_edge_cases_test.py` | context trimming, tool-round limit, mid-stream drop, Ctrl+C mid-stream, resize, connection failure, env-var and `/connect` edge cases |

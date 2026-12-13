@@ -56,15 +56,14 @@ t = text()
 ok_spinner = any(c in t for c in SPINNER)
 ok_busy_state = "working" in t
 
-# --- engine perf stats (mock has /metrics; perf thread polls every 2 s)
-# The TUI uses diff rendering: a row is only re-emitted when it changes, and
-# the mock's metrics are static, so consecutive idle polls emit nothing new.
-# Check the reconstructed screen (from the full stream) instead of the raw
-# window: the perf bar shows "engine: ..." if any poll produced it.
+# --- turn stats when idle (derived from the OpenAI stream: usage counters
+# and timings; the mock has no /metrics endpoint at all). After the turn the
+# perf bar shows "last: N tok · X t/s · prompt P". The TUI uses diff
+# rendering, so check the reconstructed screen (from the full stream).
 out.clear()
 pump(2.5)
 _engine_screen = "\n".join(screen_lines("".join(all_out), rows, cols))
-ok_engine = "engine:" in _engine_screen and "t/s" in _engine_screen
+ok_engine = "last:" in _engine_screen and "t/s" in _engine_screen and "prompt 24" in _engine_screen
 
 # --- /connect <url> to the stress server
 out.clear()
@@ -124,7 +123,7 @@ os.close(fd)
 checks = {
     "Activity spinner while working": ok_spinner,
     "'working' state in status bar": ok_busy_state,
-    "Engine perf stats when idle": ok_engine,
+    "Turn stats when idle (stream-derived)": ok_engine,
     "/connect <url>": ok_connect,
     "/connect bare host:port": ok_connect_bare,
     "/connect invalid URL rejected": ok_invalid,

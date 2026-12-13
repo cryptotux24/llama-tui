@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Mock eines llama-servers zum Smoke-Testen von llama-tui.
 
-Simuliert: GET /props, GET /v1/models, GET /tools, GET /metrics,
+Simuliert: GET /props, GET /v1/models, GET /tools,
 POST /v1/chat/completions (SSE), POST /tools.
 Verhalten: Erste Anfrage -> Tool-Call (get_time); danach -> finale Antwort.
+Kein /metrics-Endpoint: llama-tui darf keine /metrics-Abhaengigkeit haben.
 """
 import json
 import time
@@ -44,20 +45,6 @@ TOOLS = [
     },
 ]
 
-METRICS = """# HELP llamacpp:prompt_tokens_total Prompt tokens processed
-# TYPE llamacpp:prompt_tokens_total counter
-llamacpp:prompt_tokens_total 1234
-llamacpp:prompt_seconds_total 10.5
-llamacpp:prompt_tokens_seconds 117.5
-llamacpp:tokens_predicted_total 567
-llamacpp:tokens_predicted_seconds_total 12.3
-llamacpp:predicted_tokens_seconds 46.1
-llamacpp:requests_processing 0
-llamacpp:requests_deferred 0
-llamacpp:n_tokens_max 812
-"""
-
-
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         pass
@@ -83,13 +70,6 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"object": "list", "data": [{"id": "mock-model", "object": "model"}]})
         elif self.path == "/tools":
             self._json(TOOLS)
-        elif self.path == "/metrics":
-            body = METRICS.encode()
-            self.send_response(200)
-            self.send_header("Content-Type", "text/plain")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
         else:
             self._json({"error": "not found"}, 404)
 
@@ -146,6 +126,15 @@ class Handler(BaseHTTPRequestHandler):
                         "prompt_per_second": 120.0, "predicted_n": 5,
                         "predicted_ms": 100.0, "predicted_per_token_ms": 20.0,
                         "predicted_per_second": 50.0,
+                    },
+                })
+                # usage counters in a final chunk (stream_options include_usage)
+                sse({
+                    "choices": [],
+                    "usage": {
+                        "prompt_tokens": 24,
+                        "completion_tokens": 5,
+                        "total_tokens": 29,
                     },
                 })
                 self.wfile.write(b"data: [DONE]\n\n")

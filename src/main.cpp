@@ -5,8 +5,9 @@
 //   chat request in OpenAI format (definition is already OAI-compatible).
 // - Tool calls are executed via POST /tools (format see
 //   tools/server/README-dev.md in the llama.cpp repo).
-// - Performance data: timings from the completion + Prometheus /metrics
-//   (if the server runs with --metrics) + /props.
+// - Performance data: counters and timings from the OpenAI stream itself
+//   (usage + timings chunks, requested via stream_options include_usage)
+//   + /props. No /metrics dependency.
 //
 // No external dependencies: sockets, termios, ANSI escape codes.
 //
@@ -14,7 +15,7 @@
 //   UI thread    - owns all UI state (g_lines, g_input, ...), renders, reads keys.
 //   chat worker  - one chat turn (streaming + tool rounds); talks to the UI only
 //                  through the event queue.
-//   aux worker   - /connect, /tools, /props, /metrics (so the UI never blocks).
+//   aux worker   - /connect, /tools, /props (so the UI never blocks).
 // Shared state is protected by g_state_mtx (server info), g_msg_mtx (chat
 // history) and g_q_mtx (event queue).
 
@@ -69,7 +70,6 @@ static std::vector<mj::Value> g_tools;     // OpenAI tool definitions
 static std::atomic<int> g_n_ctx{0};        // context window from /props (0 = unknown)
 static std::atomic<bool> g_connected{false};
 static std::atomic<bool> g_connecting{false};
-static std::atomic<bool> g_metrics_ok{true}; // /metrics available? (perf thread)
 
 // Chat history (OpenAI format). Only completed turns live here.
 static std::mutex g_msg_mtx;
@@ -115,7 +115,7 @@ static void drain_wake_pipe() {
 // Configurable limits/timeouts (from environment variables, overridable at
 // runtime via /set). Atomic because the UI thread, chat worker, aux worker and
 // perf thread read them while /set may update them. Defaults in parentheses.
-static std::atomic<long> g_http_timeout{10};      // info fetches: /props, /v1/models, /tools, /metrics (10 s)
+static std::atomic<long> g_http_timeout{10};      // info fetches: /props, /v1/models, /tools (10 s)
 static std::atomic<long> g_tool_timeout{120};     // tool execution via POST /tools (120 s)
 static std::atomic<int> g_max_tool_rounds{50};    // tool-call rounds per chat turn (50)
 static std::atomic<size_t> g_scrollback{50000};   // max chat lines kept in the scrollback (50000; 0 = unlimited)
@@ -140,9 +140,8 @@ static long env_long(const char* name, long def) {
 }
 
 struct Event {
-    std::string kind; // delta|reasoning|line|tool|toolres|timing|done|error|info|status|perf|tick
+    std::string kind; // delta|reasoning|line|tool|toolres|done|error|info|status|perf|tick
     std::string text;
-    mj::Value timing;
     int fg = 37;      // "line" only
     bool bold = false;
 };
@@ -164,7 +163,7 @@ static bool pop_event(Event& e) {
     return true;
 }
 static void push_line(const std::string& text, int fg = 37, bool bold = false) {
-    push_event(Event{"line", text, mj::Value(), fg, bold});
+    push_event(Event{"line", text, fg, bold});
 }
 
 static HttpHeaderList auth_headers() {
@@ -713,7 +712,6 @@ static void connect_job(bool startup) {
             g_model_short = si.model_short;
             g_tools = si.tools;
             g_n_ctx = si.n_ctx;
-            g_metrics_ok = true; // perf thread may try /metrics again
         } else {
             g_model.clear();
             g_model_short.clear();
@@ -908,55 +906,6 @@ static void job_props() {
     }
 }
 
-static void job_metrics() {
-    HttpResult r = http_request(get_url() + "/metrics", "GET", "", auth_headers(), g_http_timeout, is_aborted);
-    if (!r.ok()) {
-        push_line("/metrics not available (start server with --metrics?). HTTP " +
-        std::to_string(r.status), 33);
-        return;
-    }
-    // parse Prometheus text: "name{labels} value" or "name value"
-    std::vector<std::pair<std::string, double>> metrics;
-    size_t start = 0;
-    while (start < r.body.size()) {
-        size_t e = r.body.find('\n', start);
-        if (e == std::string::npos) e = r.body.size();
-        std::string line = r.body.substr(start, e - start);
-        start = e + 1;
-        if (!line.empty() && line.back() == '\r') line.pop_back();
-        if (line.empty() || line[0] == '#') continue;
-        size_t sp = line.find_last_of(' ');
-        if (sp == std::string::npos) continue;
-        std::string name = line.substr(0, sp);
-        size_t brace = name.find('{');
-        if (brace != std::string::npos) name = name.substr(0, brace);
-        double val = strtod(line.substr(sp + 1).c_str(), nullptr);
-        metrics.emplace_back(name, val);
-    }
-    push_line("Engine metrics (/metrics):", 33, true);
-    static const char* wanted[] = {
-        "llamacpp:prompt_tokens_total",
-        "llamacpp:prompt_seconds_total",
-        "llamacpp:prompt_tokens_seconds",
-        "llamacpp:tokens_predicted_total",
-        "llamacpp:tokens_predicted_seconds_total",
-        "llamacpp:predicted_tokens_seconds",
-        "llamacpp:requests_processing",
-        "llamacpp:requests_deferred",
-        "llamacpp:n_tokens_max",
-    };
-    for (const char* w : wanted) {
-        for (const auto& m : metrics) {
-            if (m.first == w) {
-                char buf[64];
-                snprintf(buf, sizeof(buf), "%.2f", m.second);
-                push_line(std::string("  ") + w + " = " + buf, 36);
-                break;
-            }
-        }
-    }
-}
-
 // ---------------------------------------------------------------- perf thread
 
 static std::atomic<bool> g_perf_busy{false};
@@ -967,12 +916,12 @@ static std::atomic<bool> g_perf_busy{false};
 //   A window - not the average since the first token - so the number tracks
 //   the present speed instead of creeping up whenever the server's rate
 //   changes (warm-up, a reasoning -> content transition, tool-call gaps).
-// - while idle: engine-wide throughput from /metrics (every 2 s), if the
-//   server runs with --metrics.
+// - while idle: nothing to poll - the chat worker pushes a summary of the
+//   last turn's stream counters ("last: …") when a turn ends, and that
+//   stays on the bar. All stats come from the OpenAI stream itself.
 // It also pushes a "tick" event while busy, so the activity spinner keeps
 // animating even when no tokens arrive (e.g. during prompt processing).
 static void perf_loop() {
-    int iter = 0;
     // Sliding window of (time_ms, chunks) samples for the live rate.
     std::deque<std::pair<long long, unsigned long long>> window;
     unsigned long long last_chunks = 0;
@@ -981,7 +930,6 @@ static void perf_loop() {
     while (g_running) {
         std::this_thread::sleep_for(std::chrono::milliseconds(200));
         if (!g_running) break;
-        iter++;
 
         // Reset the window when not generating, so a new turn starts fresh.
         if (!g_generating.load()) {
@@ -990,7 +938,7 @@ static void perf_loop() {
         }
 
         if (g_busy.load() || g_generating.load()) {
-            push_event({"tick", "", mj::Value()}); // animate the spinner
+            push_event({"tick", ""}); // animate the spinner
             if (g_generating.load()) {
                 unsigned long long chunks = g_live_chunks.load();
                 long long now = now_ms();
@@ -1009,53 +957,13 @@ static void perf_loop() {
                         double rate = (double)dc * 1000.0 / (double)dt;
                         char buf[96];
                         snprintf(buf, sizeof(buf), "live: %.1f t/s (%llu tok)", rate, chunks);
-                        push_event({"perf", buf, mj::Value()});
+                        push_event({"perf", buf});
                     }
                 }
             }
-        } else if (g_connected.load() && g_metrics_ok.load() && iter % 10 == 0) {
-            // engine-wide stats from /metrics every 2 s while idle
-            HttpResult r = http_request(get_url() + "/metrics", "GET", "",
-                                        auth_headers(), g_http_timeout, is_aborted);
-            if (!r.ok()) {
-                g_metrics_ok = false; // no --metrics on the server; don't spam it
-                continue;
-            }
-            double prompt_tps = -1, decode_tps = -1, active = -1;
-            size_t pos = 0;
-            while (pos < r.body.size()) {
-                size_t e = r.body.find('\n', pos);
-                if (e == std::string::npos) e = r.body.size();
-                std::string line = r.body.substr(pos, e - pos);
-                pos = e + 1;
-                if (!line.empty() && line.back() == '\r') line.pop_back();
-                if (line.empty() || line[0] == '#') continue;
-                size_t sp = line.find_last_of(' ');
-                if (sp == std::string::npos) continue;
-                std::string name = line.substr(0, sp);
-                size_t brace = name.find('{');
-                if (brace != std::string::npos) name = name.substr(0, brace);
-                double val = strtod(line.c_str() + sp + 1, nullptr);
-                if (name == "llamacpp:prompt_tokens_seconds") prompt_tps = val;
-                else if (name == "llamacpp:predicted_tokens_seconds") decode_tps = val;
-                else if (name == "llamacpp:requests_processing") active = val;
-            }
-            std::string s = "engine:";
-            char buf[64];
-            if (prompt_tps >= 0) {
-                snprintf(buf, sizeof(buf), " prompt %.1f t/s", prompt_tps);
-                s += buf;
-            }
-            if (decode_tps >= 0) {
-                snprintf(buf, sizeof(buf), " · decode %.1f t/s", decode_tps);
-                s += buf;
-            }
-            if (active >= 0) {
-                snprintf(buf, sizeof(buf), " · %.0f active", active);
-                s += buf;
-            }
-            if (s.size() > 7) push_event({"perf", s, mj::Value()});
         }
+        // Idle: no polling. The bar keeps showing the last "live:" rate or
+        // the "last: …" turn summary pushed by the chat worker.
     }
 }
 
@@ -1141,7 +1049,7 @@ static void trim_history_if_needed(int prompt_n) {
     size_t removed = g_messages.size() - kept.size();
     g_messages = std::move(kept);
     push_event({"info", "Context limit reached - dropped " + std::to_string(removed) +
-        " older messages (" + std::to_string(g_messages.size()) + " kept).", mj::Value()});
+        " older messages (" + std::to_string(g_messages.size()) + " kept)."});
 }
 
 static void chat_worker_run() {
@@ -1159,11 +1067,23 @@ static void chat_worker_run() {
     g_generating = false;
     g_live_chunks = 0;
 
+    // Stream-derived stats for this turn (perf bar idle display). Everything
+    // comes from the OpenAI stream itself: the usage counters of the final
+    // chunk (stream_options include_usage), the timings object and the
+    // streamed chunks - no /metrics involved.
+    long long turn_prompt_tokens = 0;      // usage.prompt_tokens
+    long long turn_completion_tokens = 0;  // usage.completion_tokens
+    unsigned long long turn_chunks = 0;    // streamed delta chunks (fallback count)
+    long long turn_first_chunk_ms = 0;
+    long long turn_last_chunk_ms = 0;
+    double turn_pred_per_second = -1;      // timings.predicted_per_second, if sent
+    double turn_prompt_per_second = -1;    // timings.prompt_per_second, if sent
+
     for (int round = 1; ; round++) {
         if (g_abort.load()) { fail_reason = "aborted"; break; }
         if (round > g_max_tool_rounds) {
             push_event({"info", "Tool round limit (" + std::to_string(g_max_tool_rounds) +
-                ") reached - stopping.", mj::Value()});
+                ") reached - stopping."});
             // keep the history well-formed: it has to end with an assistant message
             msgs.push_back(make_assistant("(Stopped: tool round limit reached.)"));
             completed = true;
@@ -1186,6 +1106,10 @@ static void chat_worker_run() {
         for (const auto& m : msgs) marr.push(m);
         req["messages"] = marr;
         req["stream"] = mj::mkBool(true);
+        // Ask for the usage counters in a final stream chunk.
+        mj::Value so = mj::mkObj();
+        so["include_usage"] = mj::mkBool(true);
+        req["stream_options"] = so;
         if (!tools.empty()) {
             mj::Value tarr = mj::mkArr();
             for (const auto& t : tools) tarr.push(t);
@@ -1199,13 +1123,18 @@ static void chat_worker_run() {
         std::string err;
         long status = 0;
 
-        // counts every streamed chunk for the live tokens/s display
+        // counts every streamed chunk for the live tokens/s display and
+        // tracks the turn's wall-clock window for the final summary
         auto note_chunk = [&]() {
             if (!g_generating.exchange(true)) {
                 g_live_chunks = 0;
                 g_live_start_ms = now_ms();
             }
             g_live_chunks.fetch_add(1);
+            turn_chunks++;
+            long long t = now_ms();
+            if (turn_first_chunk_ms == 0) turn_first_chunk_ms = t;
+            turn_last_chunk_ms = t;
         };
 
         bool ok = http_sse(url + "/v1/chat/completions", mj::dump(req), auth_headers(),
@@ -1222,6 +1151,18 @@ static void chat_worker_run() {
                                if (const mj::Value* t = v.find("timings")) {
                                    if (!t->is_null()) timings = *t;
                                }
+                               // usage counters arrive in a final chunk with
+                               // empty choices (stream_options include_usage)
+                               if (const mj::Value* u = v.find("usage")) {
+                                   if (u->is_object()) {
+                                       if (const mj::Value* pt = u->find("prompt_tokens")) {
+                                           if (pt->is_number()) turn_prompt_tokens = (long long)pt->as_number();
+                                       }
+                                       if (const mj::Value* ct = u->find("completion_tokens")) {
+                                           if (ct->is_number()) turn_completion_tokens = (long long)ct->as_number();
+                                       }
+                                   }
+                               }
                                const mj::Value* ch = v.find("choices");
                                if (!ch || !ch->is_array() || ch->arr.empty()) return;
                                const mj::Value& c = ch->arr[0];
@@ -1231,14 +1172,14 @@ static void chat_worker_run() {
                                    if (dc->is_string() && !dc->str.empty()) {
                                        content += dc->str;
                                        note_chunk();
-                                       push_event({"delta", dc->str, mj::Value()});
+                                       push_event({"delta", dc->str});
                                    }
                                }
                                if (const mj::Value* rc = d->find("reasoning_content")) {
                                    if (rc->is_string() && !rc->str.empty()) {
                                        reasoning += rc->str;
                                        note_chunk();
-                                       push_event({"reasoning", rc->str, mj::Value()});
+                                       push_event({"reasoning", rc->str});
                                    }
                                }
                                if (const mj::Value* tcs = d->find("tool_calls")) {
@@ -1272,9 +1213,9 @@ static void chat_worker_run() {
             fail_reason = g_abort.load() ? "aborted"
             : (err.empty() ? ("HTTP " + std::to_string(status)) : err);
             if (g_abort.load()) {
-                push_event({"error", "Generation aborted.", mj::Value()});
+                push_event({"error", "Generation aborted."});
             } else {
-                push_event({"error", "Request failed: " + fail_reason, mj::Value()});
+                push_event({"error", "Request failed: " + fail_reason});
             }
             break;
         }
@@ -1308,9 +1249,14 @@ static void chat_worker_run() {
         msgs.push_back(am);
 
         if (!timings.is_null()) {
-            push_event({"timing", "", timings});
             if (const mj::Value* pn = timings.find("prompt_n")) {
                 if (pn->is_number()) last_prompt_n = (int)pn->as_number();
+            }
+            if (const mj::Value* pps = timings.find("predicted_per_second")) {
+                if (pps->is_number()) turn_pred_per_second = pps->as_number();
+            }
+            if (const mj::Value* prs = timings.find("prompt_per_second")) {
+                if (prs->is_number()) turn_prompt_per_second = prs->as_number();
             }
         }
 
@@ -1321,7 +1267,7 @@ static void chat_worker_run() {
 
         // execute tools via POST /tools (no confirmation - by design)
         for (const auto& tc : calls) {
-            push_event({"tool", tc.name + (tc.args == "{}" ? "" : " " + tc.args), mj::Value()});
+            push_event({"tool", tc.name + (tc.args == "{}" ? "" : " " + tc.args)});
 
             std::string result;
             mj::Value params;
@@ -1362,7 +1308,7 @@ static void chat_worker_run() {
             if (result.size() > 4000) {
                 result = utf8_truncate(result, 4000) + " ... (truncated)";
             }
-            push_event({"toolres", result, mj::Value()});
+            push_event({"toolres", result});
 
             mj::Value tm = mj::mkObj();
             tm["role"] = mj::mkStr("tool");
@@ -1385,25 +1331,51 @@ static void chat_worker_run() {
         } else if (g_messages.size() == base && base > 0) {
             g_messages.pop_back(); // nothing was produced: drop the dangling user message
             if (!g_abort.load()) {
-                push_event({"info", "Message not kept in history (press ↑ to edit and resend).",
-                    mj::Value()});
+                push_event({"info", "Message not kept in history (press ↑ to edit and resend)."});
             }
         }
     }
 
     // keep long sessions within the context window
     if (last_prompt_n > 0) trim_history_if_needed(last_prompt_n);
+
+    // Perf bar idle display: a summary of this turn, derived entirely from
+    // the stream (usage counters, timings, chunk timing). Stays on the bar
+    // until the next turn overwrites it.
+    if (turn_chunks > 0 || turn_completion_tokens > 0) {
+        long long tokens = (turn_completion_tokens > 0)
+                         ? turn_completion_tokens : (long long)turn_chunks;
+        double tps = turn_pred_per_second;
+        if (tps <= 0 && turn_last_chunk_ms > turn_first_chunk_ms) {
+            tps = (double)tokens * 1000.0 / (double)(turn_last_chunk_ms - turn_first_chunk_ms);
+        }
+        std::string s = "last: " + std::to_string(tokens) + " tok";
+        if (tps > 0) {
+            char buf[32];
+            snprintf(buf, sizeof(buf), " · %.1f t/s", tps);
+            s += buf;
+        }
+        if (turn_prompt_tokens > 0) {
+            s += " · prompt " + std::to_string(turn_prompt_tokens);
+            if (turn_prompt_per_second > 0) {
+                char buf[32];
+                snprintf(buf, sizeof(buf), " tok @ %.1f t/s", turn_prompt_per_second);
+                s += buf;
+            }
+        }
+        push_event({"perf", s});
+    }
 }
 
 static void chat_worker() {
     try {
         chat_worker_run();
     } catch (const std::exception& ex) {
-        push_event({"error", std::string("Internal error: ") + ex.what(), mj::Value()});
+        push_event({"error", std::string("Internal error: ") + ex.what()});
     } catch (...) {
-        push_event({"error", "Internal error", mj::Value()});
+        push_event({"error", "Internal error"});
     }
-    push_event({"done", "", mj::Value()});
+    push_event({"done", ""});
     g_generating = false;
     g_busy = false;
     // Clear the abort flag once the turn is over (it was set by Ctrl+C), so
@@ -1422,7 +1394,6 @@ static const HelpEntry kHelpCommands[] = {
     {"/help",     "show help"},
     {"/tools",    "list tool sources; /tools <source> lists a source's tools"},
     {"/props",    "show props"},
-    {"/metrics",  "show metrics"},
     {"/connect",  "reconnect, optionally to a new URL: /connect http://host:port"},
     {"/set",      "override a setting at runtime: /set MAX_TOOL_ROUNDS=123"},
     {"/clear",    "delete chat history"},
@@ -1590,7 +1561,6 @@ static void run_command(const std::string& cmd) {
         return;
     }
     if (cmd == "/props") { run_aux_command(job_props); return; }
-    if (cmd == "/metrics") { run_aux_command(job_metrics); return; }
     if (cmd == "/connect" || cmd.compare(0, 9, "/connect ") == 0) {
         // /connect            -> reconnect to the current URL
         // /connect <url>      -> reconnect to a different server
@@ -1950,25 +1920,6 @@ static void apply_event(const Event& e) {
     }
     if (e.kind == "perf") {
         g_perf = e.text; // live stats from the perf thread
-        return;
-    }
-    if (e.kind == "timing") {
-        const mj::Value& t = e.timing;
-        auto f = [&](const char* key, int prec) {
-            char buf[32];
-            const mj::Value* v = t.find(key);
-            if (!v || !v->is_number()) return std::string("-");
-            snprintf(buf, sizeof(buf), "%.*f", prec, v->as_number());
-            return std::string(buf);
-        };
-        auto i = [&](const char* key) -> std::string {
-            const mj::Value* v = t.find(key);
-            if (!v || !v->is_number()) return std::string("-");
-            return std::to_string((long long)v->as_number());
-        };
-        g_perf = "PP " + f("prompt_per_second", 1) + " t/s (" + i("prompt_n") + "+" + i("cache_n") +
-        " tok) | TG " + f("predicted_per_second", 1) + " t/s (" + i("predicted_n") +
-        " tok, " + f("predicted_per_token_ms", 1) + " ms/tok)";
         return;
     }
     if (e.kind == "done") {

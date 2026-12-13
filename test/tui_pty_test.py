@@ -39,8 +39,6 @@ os.write(fd, b"/tools\n")      # Tools anzeigen
 pump(0.5)
 os.write(fd, b"/props\n")      # Props anzeigen
 pump(0.5)
-os.write(fd, b"/metrics\n")    # Metriken anzeigen
-pump(0.5)
 os.write(fd, b"Hallo\n")       # Chat-Nachricht (Tool-Call-Flow)
 pump(1.5)
 # Editieren der Eingabezeile: Tippen, Cursormovement, Einfuegen, DEL
@@ -78,11 +76,11 @@ checks = {
     "Connected": "Connected" in text,
     "Tools shown": "Tool sources" in text and "server (2 tools)" in text,
     "Props shown": "mock-model-Q4_K_M.gguf" in text,
-    "Metrics shown": "llamacpp:prompt_tokens_total" in text,
+    # Stream-derived turn stats on the perf bar (usage + timings, no /metrics)
+    "Turn stats shown": "last: 5 tok" in text and "50.0 t/s" in text and "prompt 24" in text,
     "Tool call executed": "Tool call" in text,
     "Tool result": "server time" in text,
     "Answer received": "now" in text,
-    "Timing": "PP" in text and "t/s" in text,
     "Insert at cursor": "abXc" in text,
     "Ctrl+A + insert": "ZabXc" in text,
     "DEL at cursor": "Zabc" in text,
