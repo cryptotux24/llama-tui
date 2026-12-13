@@ -72,27 +72,45 @@ Snapshot Collector::collect() {
         s.error = h.error;
     }
 
-    // --- /props ---------------------------------------------------------
-    HttpResult p = get("/props");
-    if (p.ok()) {
-        std::string err;
-        mj::Value v = parse_json(p.body, err);
-        if (!err.empty()) {
-            s.props_error = "bad JSON: " + err;
-        } else {
-            s.raw_props = v;
-            s.has_props = true;
-            if (const mj::Value* mp = s.raw_props.find("model_path")) s.model_path = mp->as_string();
-            if (const mj::Value* bi = s.raw_props.find("build_info")) s.build_info = bi->as_string();
-            if (const mj::Value* sl = s.raw_props.find("is_sleeping")) s.is_sleeping = sl->as_bool();
-            if (const mj::Value* ts = s.raw_props.find("total_slots")) s.total_slots = (long)ts->as_number();
-            if (const mj::Value* dgs = s.raw_props.find("default_generation_settings")) {
-                if (const mj::Value* nc = dgs->find("n_ctx")) s.n_ctx = (long)nc->as_number();
+    // --- /props (fetched once, then cached - it rarely changes) ----------
+    if (!props_cached_) {
+        HttpResult p = get("/props");
+        if (p.ok()) {
+            std::string err;
+            mj::Value v = parse_json(p.body, err);
+            if (!err.empty()) {
+                s.props_error = "bad JSON: " + err;
+            } else {
+                s.raw_props = v;
+                s.has_props = true;
+                if (const mj::Value* mp = s.raw_props.find("model_path")) s.model_path = mp->as_string();
+                if (const mj::Value* bi = s.raw_props.find("build_info")) s.build_info = bi->as_string();
+                if (const mj::Value* sl = s.raw_props.find("is_sleeping")) s.is_sleeping = sl->as_bool();
+                if (const mj::Value* ts = s.raw_props.find("total_slots")) s.total_slots = (long)ts->as_number();
+                if (const mj::Value* dgs = s.raw_props.find("default_generation_settings")) {
+                    if (const mj::Value* nc = dgs->find("n_ctx")) s.n_ctx = (long)nc->as_number();
+                }
+                // Cache for later polls (a failed fetch stays uncached).
+                cached_props_ = s.raw_props;
+                cached_model_path_ = s.model_path;
+                cached_build_info_ = s.build_info;
+                cached_is_sleeping_ = s.is_sleeping;
+                cached_total_slots_ = s.total_slots;
+                cached_n_ctx_ = s.n_ctx;
+                props_cached_ = true;
             }
+        } else {
+            s.props_error = status_err(p);
+            if (p.status == 401 || p.status == 403) s.props_error += " (unauthorized - set --api-key?)";
         }
     } else {
-        s.props_error = status_err(p);
-        if (p.status == 401 || p.status == 403) s.props_error += " (unauthorized - set --api-key?)";
+        s.raw_props = cached_props_;
+        s.has_props = true;
+        s.model_path = cached_model_path_;
+        s.build_info = cached_build_info_;
+        s.is_sleeping = cached_is_sleeping_;
+        s.total_slots = cached_total_slots_;
+        s.n_ctx = cached_n_ctx_;
     }
 
     // --- /slots ---------------------------------------------------------
@@ -221,15 +239,22 @@ Snapshot Collector::collect() {
         s.metrics_error = status_err(m);
     }
 
-    // --- /lora-adapters (optional) ---------------------------------------
-    HttpResult l = get("/lora-adapters");
-    if (l.ok()) {
-        std::string err;
-        mj::Value v = parse_json(l.body, err);
-        if (err.empty() && v.is_array()) {
-            s.has_lora = true;
-            s.lora_count = (long)v.arr.size();
+    // --- /lora-adapters (optional; fetched once, then cached) ------------
+    if (!lora_cached_) {
+        HttpResult l = get("/lora-adapters");
+        if (l.ok()) {
+            std::string err;
+            mj::Value v = parse_json(l.body, err);
+            if (err.empty() && v.is_array()) {
+                s.has_lora = true;
+                s.lora_count = (long)v.arr.size();
+                cached_lora_count_ = s.lora_count;
+                lora_cached_ = true;
+            }
         }
+    } else {
+        s.has_lora = true;
+        s.lora_count = cached_lora_count_;
     }
 
     return s;

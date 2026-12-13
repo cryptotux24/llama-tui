@@ -4,9 +4,10 @@
 // Endpoints used:
 //   GET /health         - readiness (200 ok / 503 loading)
 //   GET /props          - model path, build info, slot count, n_ctx, sleeping
+//                         (fetched once, then cached - it rarely changes)
 //   GET /slots          - per-slot processing state (decoded/remaining tokens)
 //   GET /metrics        - Prometheus counters (only with server --metrics)
-//   GET /lora-adapters  - loaded LoRA adapters (optional)
+//   GET /lora-adapters  - loaded LoRA adapters (optional; fetched once, cached)
 #pragma once
 
 #include <string>
@@ -89,7 +90,9 @@ class Collector {
 public:
     Collector(std::string url, std::string api_key, long timeout_sec, double window_sec);
 
-    // Fetch all endpoints once, update the live-rate history, return snapshot.
+    // Poll the dynamic endpoints (/health, /slots, /metrics) plus the
+    // cached-once static ones (/props, /lora-adapters); update the live-rate
+    // history and return the snapshot.
     Snapshot collect();
 
     const std::string& url() const { return url_; }
@@ -109,6 +112,19 @@ private:
     // generating does not report a rate diluted by idle time.
     struct HistSample { double t; long decoded; bool processing; };
     std::map<long, std::deque<HistSample>> slot_history_;
+
+    // /props and /lora-adapters rarely change: fetch them once (first
+    // success) and reuse the cached values on later polls. A failed fetch
+    // is not cached, so a server that was not up yet is picked up later.
+    bool props_cached_ = false;
+    mj::Value cached_props_;
+    std::string cached_model_path_;
+    std::string cached_build_info_;
+    bool cached_is_sleeping_ = false;
+    long cached_total_slots_ = 0;
+    long cached_n_ctx_ = 0;
+    bool lora_cached_ = false;
+    long cached_lora_count_ = 0;
 };
 
 // Format helpers shared by the plain-text and TUI renderers.

@@ -1750,9 +1750,9 @@ static void handle_set(const std::string& arg) {
     }
     std::string name = trim_ws(arg.substr(0, eq));
     std::string value = trim_ws(arg.substr(eq + 1));
-    // Normalize: drop an optional LLAMA_TUI_ prefix, then uppercase.
-    if (name.size() > 10 && name.compare(0, 10, "LLAMA_TUI_") == 0) name = name.substr(10);
+    // Normalize: uppercase, then drop an optional LLAMA_TUI_ prefix.
     for (auto& c : name) c = (char)std::toupper((unsigned char)c);
+    if (name.size() > 10 && name.compare(0, 10, "LLAMA_TUI_") == 0) name = name.substr(10);
 
     if (name == "URL") {
         if (g_busy.load()) { add_line("Busy - please wait for the current response.", 33); return; }
