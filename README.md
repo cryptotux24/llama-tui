@@ -140,47 +140,77 @@ suite (chat client **and** dashboard):
 make test
 ```
 
+The test tree is organised by concern:
+
+```
+test/
+  run_tests.py        master runner (make test)
+  framework.py        shared library: Server, TuiApp, Checks, live_url()
+  tui_screen.py       terminal emulator for the chat-client tests
+  term_emul.py        terminal emulator for the dashboard tests
+  suites/
+    tui/              llama-tui suites (chat client)
+    stats/            llama-stats suites (dashboard)
+  mocks/              mock llama-server implementations
+  tools/              interactive debug helpers (capture_frame, live_perf_probe)
+```
+
 Each suite is **self-contained**: it starts the mock servers it needs on
 free ports (via `framework.Server`) and tears them down afterwards, so there
 is no global server management and no fixed-port juggling. Suites run as
-separate processes (isolation) and exit non-zero when a check fails.
+separate processes (isolation) and exit non-zero when a check fails. Every
+suite can also be run directly (`python3 test/suites/tui/tui_pty_test.py`).
 
 The shared test framework lives in `test/framework.py`:
 
-- `Server` - runs a mock server script on a free port, waits until it is up
-  (context manager, terminates it on exit).
-- `TuiApp` - runs a TUI binary in a pty: `send()`/`send_line()`/`send_key()`,
-  `pump()`, `text`/`screen()`, `wait_for()`, `resize()`, and clean-up on exit.
+- `Server` - runs a mock server script (from `test/mocks/`) on a free port,
+  waits until it is up (context manager, terminates it on exit).
+- `TuiApp` - runs a TUI binary in a pty: `send()`/`send_line()`, `pump()`,
+  `text`/`screen()`, `wait_for()`, `resize()`, and clean-up on exit.
 - `Checks` - collects pass/fail results and prints a summary.
+- `live_url()` - the live llama-server URL when reachable (else `None`).
 
-Individual suites (run them directly, or via `make test`):
+### Live-server testing
+
+When a real llama-server is reachable the suite **also** runs against it:
+`suites/tui/live_server_test.py` checks connection, `/props` and one full
+chat turn. It defaults to `http://llama:8080` and is skipped (not failed)
+when no server is reachable, so `make test` stays green without one. Point
+it elsewhere with `LLAMA_LIVE_URL`:
+
+```sh
+LLAMA_LIVE_URL=http://myhost:8080 make test
+```
+
+### Suites
 
 | Suite | Covers |
 |-------|--------|
-| `test/tui_pty_test.py`        | basic chat, tools, props, stream stats, input editing |
-| `test/tui_overflow_test.py`   | input/history visible when the chat overflows the screen |
-| `test/tui_features_test.py`   | `/connect <url>`, activity spinner, live/engine perf stats, scrollback |
-| `test/tui_edge_cases_test.py` | context trimming, tool-round limit, mid-stream drop, Ctrl+C mid-stream, resize, connection failure, env-var and `/connect` edge cases |
-| `test/tui_scrollback_cap_test.py` | scrollback buffer stays bounded and the app survives heavy trimming |
-| `test/tui_live_rate_test.py`  | live tokens/s tracks the present speed (reasoning → answer transition) |
-| `test/tui_tools_format_test.py` | `/tools` output: descriptions cut to 2 lines, ellipsised, no dangling dash |
-| `test/tui_tools_call_test.py` | `/tools` grouping (servers → tools) and direct tool calls with parameter prompts |
-| `test/tui_tools_legacy_test.py` | `/tools` on older llama.cpp builds without the `mcp_server` field (servers derived from `<server>_<tool>` names) |
-| `test/tui_idle_silence_test.py` | idle rewrites no screen rows (selection-safe); busy streams do |
-| `test/tui_set_test.py`        | `/set NAME=value`: confirmation, listing, prefix/case tolerance, validation |
-| `test/tui_queue_test.py`      | `/run` prompt queue: fresh contexts, `/queue`, `/queue rm`, CTRL+C, `/clear` |
-| `test/smoke_test.py`          | llama-stats CLI modes (`--plain`/`--json`/`--watch`), exit codes, edge cases |
-| `test/live_stats_test.py`     | llama-stats live rate and `/slots` parsing (array + object `next_token`) |
-| `test/tui_layout_test.py`     | llama-stats TUI layout: no wrapping, sections, centered help box |
-| `test/pty_test.py`            | llama-stats TUI in a pty: alternate screen, keys, clean exit |
-| `test/stress_pty_test.py`     | measures the render rate while streaming (informational) |
+| `suites/tui/tui_pty_test.py`        | basic chat, tools, props, stream stats, input editing |
+| `suites/tui/tui_overflow_test.py`   | input/history visible when the chat overflows the screen |
+| `suites/tui/tui_features_test.py`   | `/connect <url>`, activity spinner, live/engine perf stats, scrollback |
+| `suites/tui/tui_edge_cases_test.py` | context trimming, tool-round limit, mid-stream drop, Ctrl+C mid-stream, resize, connection failure, env-var and `/connect` edge cases |
+| `suites/tui/tui_scrollback_cap_test.py` | scrollback buffer stays bounded and the app survives heavy trimming |
+| `suites/tui/tui_live_rate_test.py`  | live tokens/s tracks the present speed (reasoning → answer transition) |
+| `suites/tui/tui_tools_format_test.py` | `/tools` output: descriptions cut to 2 lines, ellipsised, no dangling dash |
+| `suites/tui/tui_tools_call_test.py` | `/tools` grouping (servers → tools) and direct tool calls with parameter prompts |
+| `suites/tui/tui_tools_legacy_test.py` | `/tools` on older llama.cpp builds without the `mcp_server` field (servers derived from `<server>_<tool>` names) |
+| `suites/tui/tui_idle_silence_test.py` | idle rewrites no screen rows (selection-safe); busy streams do |
+| `suites/tui/tui_set_test.py`        | `/set NAME=value`: confirmation, listing, prefix/case tolerance, validation |
+| `suites/tui/tui_queue_test.py`      | `/run` prompt queue: fresh contexts, `/queue`, `/queue rm`, CTRL+C, `/clear` |
+| `suites/tui/live_server_test.py`    | connection, `/props` and a chat turn against a **real** server (skipped if unreachable) |
+| `suites/tui/stress_pty_test.py`     | measures the render rate while streaming (informational) |
+| `suites/stats/smoke_test.py`        | llama-stats CLI modes (`--plain`/`--json`/`--watch`), exit codes, edge cases |
+| `suites/stats/live_stats_test.py`   | llama-stats live rate and `/slots` parsing (array + object `next_token`) |
+| `suites/stats/stats_layout_test.py` | llama-stats TUI layout: no wrapping, sections, centered help box |
+| `suites/stats/stats_pty_test.py`    | llama-stats TUI in a pty: alternate screen, keys, clean exit |
 
-The mock servers (`test/*_server.py`) each take an optional port argument and
-default to a fixed port, so they can also be started by hand for interactive
-use:
+The mock servers (`test/mocks/*_server.py`) each take an optional port
+argument and default to a fixed port, so they can also be started by hand for
+interactive use:
 
 ```sh
-python3 test/mock_server.py 8099 &          # general-purpose mock
+python3 test/mocks/mock_server.py 8099 &   # general-purpose mock
 LLAMA_TUI_URL=http://127.0.0.1:8099 ./llama-tui
 ```
 

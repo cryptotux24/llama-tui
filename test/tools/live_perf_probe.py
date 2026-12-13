@@ -15,11 +15,16 @@ cols, rows = 100, 30
 port = sys.argv[1] if len(sys.argv) > 1 else "8098"
 ntok = int(sys.argv[2]) if len(sys.argv) > 2 else 1000
 
+# Project root (two levels up from test/tools/), so the binary is found
+# regardless of the current working directory.
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+BIN = os.path.join(ROOT, "llama-tui-dynamic")
+
 pid, fd = pty.fork()
 if pid == 0:
     os.environ["LLAMA_TUI_URL"] = "http://127.0.0.1:%s" % port
     os.environ["TERM"] = "xterm-256color"
-    os.execv("./llama-tui-dynamic", ["./llama-tui-dynamic"])
+    os.execv(BIN, [BIN])
 fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
 
 out = []

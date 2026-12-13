@@ -15,7 +15,10 @@ import sys
 import time
 import html
 
-os.chdir(os.path.dirname(os.path.abspath(__file__)) + "/..")
+# Project root (two levels up from test/tools/), so the relative paths below
+# work regardless of the current working directory.
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+os.chdir(ROOT)
 
 port = sys.argv[1]
 outfile = sys.argv[2]
@@ -26,7 +29,7 @@ s.bind(("127.0.0.1", 0))
 port = str(s.getsockname()[1])
 s.close()
 
-mock = subprocess.Popen([sys.executable, "test/stats_mock_server.py", port],
+mock = subprocess.Popen([sys.executable, "test/mocks/stats_mock_server.py", port],
                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 time.sleep(0.5)
 

@@ -17,6 +17,11 @@ import sys
 import termios
 import time
 
+# Allow running this suite standalone: put the test/ root on sys.path
+# so the shared framework modules are importable.
+sys.path.insert(0, os.path.abspath(os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "..", "..")))
+
 from framework import ROOT, Server
 
 COLS, ROWS = 100, 30

@@ -49,6 +49,32 @@ def free_port() -> int:
         return s.getsockname()[1]
 
 
+LIVE_URL_DEFAULT = "http://llama:8080"
+
+
+def live_url(timeout: float = 2.0) -> Optional[str]:
+    """Return the live llama-server URL when it is reachable, else None.
+
+    The URL can be overridden with the LLAMA_LIVE_URL environment variable.
+    """
+    url = os.environ.get("LLAMA_LIVE_URL", LIVE_URL_DEFAULT)
+    rest = url.split("://", 1)[-1].split("/", 1)[0]
+    host, port = "127.0.0.1", 8080
+    if ":" in rest:
+        host, port_s = rest.split(":", 1)
+        try:
+            port = int(port_s)
+        except ValueError:
+            return None
+    elif rest:
+        host = rest
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return url
+    except OSError:
+        return None
+
+
 class Server:
     """A mock server script running on a free port (context manager).
 
@@ -58,14 +84,14 @@ class Server:
             with Server("stats_mock_server.py", env={"MOCK_BUSY_SLOTS": "2"}) as url2:
                 ...
 
-    The script is started as ``python3 test/<script> <port> [args...]``;
+    The script is started as ``python3 test/mocks/<script> <port> [args...]``;
     extra env vars can be passed via ``env``. The server is terminated when
     the context exits.
     """
 
     def __init__(self, script: str, *args: str,
                  env: Optional[Dict[str, str]] = None, timeout: float = 5.0):
-        self.script = script if os.path.isabs(script) else os.path.join(HERE, script)
+        self.script = script if os.path.isabs(script) else os.path.join(HERE, "mocks", script)
         self.args = [str(a) for a in args]
         self.env = env or {}
         self.timeout = timeout

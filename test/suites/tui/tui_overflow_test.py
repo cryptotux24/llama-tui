@@ -8,6 +8,13 @@ hervolgter Text war unsichtbar, obwohl Enter ihn trotzdem absendete.
 """
 import sys
 
+import os
+
+# Allow running this suite standalone: put the test/ root on sys.path
+# so the shared framework modules are importable.
+sys.path.insert(0, os.path.abspath(os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "..", "..")))
+
 from framework import Checks, Server, TuiApp
 
 COLS, ROWS = 100, 10  # kleiner Terminal -> Chat laeuft ueber
