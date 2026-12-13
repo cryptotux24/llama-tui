@@ -2035,6 +2035,8 @@ static void submit() {
     // "/command" runs a command; "//text" sends "/text" as a normal message
     bool is_command = text[0] == '/' && !(text.size() >= 2 && text[1] == '/');
     if (is_command) {
+        // Commands join the input history too, so ↑/↓ cycles through them.
+        if (g_history.empty() || g_history.back() != text) g_history.push_back(text);
         g_input.clear();
         g_input_pos = 0;
         g_hist_idx = -1;
