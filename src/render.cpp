@@ -218,6 +218,15 @@ std::string build_frame(const Snapshot& s, const RenderOpts& o) {
         (s.props_error.empty() ? "unavailable" : s.props_error) + ")"), P));
     }
 
+    // Uptime: the server-reported value when the server provides one,
+    // otherwise the tool uptime (exact). No estimates.
+    {
+        std::string up = s.server_uptime >= 0.0
+            ? P.green(fmt_duration(s.server_uptime))
+            : fmt_duration(s.tool_uptime);
+        req(kv("up", up, P));
+    }
+
     // ---- LIVE section ----------------------------------------------------
     // Always present: the live rate is computed from /slots and works even
     // without --metrics. Cumulative stats are added when /metrics responds.

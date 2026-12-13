@@ -5,10 +5,17 @@
 #include <cmath>
 #include <algorithm>
 
+static double monotonic_now() {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec + ts.tv_nsec * 1e-9;
+}
+
 Collector::Collector(std::string url, std::string api_key, long timeout_sec, double window_sec)
     : url_(std::move(url)), api_key_(std::move(api_key)), timeout_(timeout_sec), window_(window_sec) {
     // Normalize: strip trailing slash.
     while (url_.size() > 1 && url_.back() == '/') url_.pop_back();
+    start_ = monotonic_now(); // tool uptime baseline
 }
 
 HttpResult Collector::get(const std::string& path) {
@@ -27,12 +34,6 @@ void Collector::note_history(double now, long total_decoded) {
         auto& q = kv.second;
         while (q.size() > 2 && now - q.front().t > window_) q.pop_front();
     }
-}
-
-static double monotonic_now() {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return ts.tv_sec + ts.tv_nsec * 1e-9;
 }
 
 // Parse JSON, returning a null Value and setting err on failure.
@@ -71,6 +72,11 @@ Snapshot Collector::collect() {
     } else {
         s.error = h.error;
     }
+
+    // --- uptime ----------------------------------------------------------
+    // The tool uptime is exact. The server uptime is only shown when the
+    // server reports one itself (parsed from /props below) - no estimates.
+    s.tool_uptime = now - start_;
 
     // --- /props (fetched once, then cached - it rarely changes) ----------
     if (!props_cached_) {
@@ -111,6 +117,19 @@ Snapshot Collector::collect() {
         s.is_sleeping = cached_is_sleeping_;
         s.total_slots = cached_total_slots_;
         s.n_ctx = cached_n_ctx_;
+    }
+
+    // Server-reported uptime: use it when the server provides one; otherwise
+    // the tool uptime is shown instead (no estimates).
+    if (s.has_props) {
+        for (const char* key : {"uptime", "uptime_seconds", "server_uptime"}) {
+            if (const mj::Value* u = s.raw_props.find(key)) {
+                if (u->is_number() && u->as_number() >= 0.0) {
+                    s.server_uptime = u->as_number();
+                    break;
+                }
+            }
+        }
     }
 
     // --- /slots ---------------------------------------------------------
@@ -300,6 +319,12 @@ mj::Value Snapshot::to_json(const std::string& server) const {
     derived["spec_accept_ratio"] = mj::Value::mkNum(spec_accept_ratio);
     root["derived"] = derived;
 
+    mj::Value uptime = mj::Value::mkObj();
+    uptime["tool_sec"] = mj::Value::mkNum(tool_uptime);
+    // server-reported uptime; null when the server does not provide one
+    uptime["server_sec"] = server_uptime >= 0.0 ? mj::Value::mkNum(server_uptime) : mj::Value();
+    root["uptime"] = uptime;
+
     if (has_lora) {
         mj::Value lora = mj::Value::mkObj();
         lora["count"] = mj::Value::mkNum((double)lora_count);
@@ -330,4 +355,16 @@ std::string fmt_tok_s(double v) {
     char buf[32];
     snprintf(buf, sizeof(buf), "%.1f tok/s", v);
     return buf;
+}
+
+// Human duration: "42s", "5m 32s", "3h 12m", "2d 5h"; negative -> "-".
+std::string fmt_duration(double sec) {
+    if (sec < 0.0) return "-";
+    long long s = (long long)sec;
+    if (s < 60) return std::to_string(s) + "s";
+    long long m = s / 60;
+    if (m < 60) return std::to_string(m) + "m " + std::to_string(s % 60) + "s";
+    long long h = m / 60;
+    if (h < 24) return std::to_string(h) + "h " + std::to_string(m % 60) + "m";
+    return std::to_string(h / 24) + "d " + std::to_string(h % 24) + "h";
 }

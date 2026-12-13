@@ -53,6 +53,7 @@ def main() -> int:
         checks.check("plain: spec decode", "accepted" in out)
         checks.check("plain: lora", "lora 1" in out)
         checks.check("plain: ctx bar", "ctx" in out)
+        checks.check("plain: uptime shown", "up" in out and "(est.)" not in out)
 
         # --json snapshot
         rc, out = run("--json", url)
@@ -60,6 +61,7 @@ def main() -> int:
         checks.check("json: parses", json_parses(out))
         checks.check("json: metrics parsed", '"llamacpp:prompt_tokens_total"' in out)
         checks.check("json: derived", '"live_tps"' in out)
+        checks.check("json: uptime", '"uptime"' in out and '"tool_sec"' in out)
 
         # exit codes
         rc, _ = run("--plain", url)
