@@ -72,33 +72,33 @@ namespace {
 
     void usage(FILE* out) {
         fprintf(out,
-"llama-stats %s - TUI dashboard for llama.cpp servers (read-only)\n"
-"\n"
-"Usage: llama-stats [options] [URL]\n"
-"\n"
-"Options:\n"
-"  URL              server URL (default: $LLAMA_STATS_URL or http://127.0.0.1:8080)\n"
-"  --url URL        same as the positional URL\n"
-"  --interval S     polling interval in seconds (default 1.0)\n"
-"  --window S       sliding window for live token rates (default 3.0)\n"
-"  --timeout S      HTTP timeout in seconds (default 5)\n"
-"  --api-key KEY    bearer token (or $LLAMA_STATS_API_KEY)\n"
-"  --json           print one JSON snapshot and exit (pipe into jq)\n"
-"  --plain          print one plain-text snapshot and exit\n"
-"  --watch          print plain-text snapshots every --interval (like watch)\n"
-"  --no-color       disable ANSI colors\n"
-"  -h, --help       show this help and exit\n"
-"  -V, --version    show version and exit\n"
-"\n"
-"If stdout is not a terminal and no mode is given, a single plain-text\n"
-"snapshot is printed - so `llama-stats URL | grep tok` just works.\n"
-"\n"
-"Endpoints used: GET /health /props /slots /metrics /lora-adapters.\n"
-"/metrics requires the server to run with --metrics; everything else works\n"
-"without it. The tool never writes to the server.\n"
-"\n"
-"Exit status: 0 ok, 1 server unreachable, 2 usage error.\n",
-            VERSION);
+                "llama-stats %s - TUI dashboard for llama.cpp servers (read-only)\n"
+                "\n"
+                "Usage: llama-stats [options] [URL]\n"
+                "\n"
+                "Options:\n"
+                "  URL              server URL (default: $LLAMA_STATS_URL or http://127.0.0.1:8080)\n"
+                "  --url URL        same as the positional URL\n"
+                "  --interval S     polling interval in seconds (default 1.0)\n"
+                "  --window S       sliding window for live token rates (default 3.0)\n"
+                "  --timeout S      HTTP timeout in seconds (default 5)\n"
+                "  --api-key KEY    bearer token (or $LLAMA_STATS_API_KEY)\n"
+                "  --json           print one JSON snapshot and exit (pipe into jq)\n"
+                "  --plain          print one plain-text snapshot and exit\n"
+                "  --watch          print plain-text snapshots every --interval (like watch)\n"
+                "  --no-color       disable ANSI colors\n"
+                "  -h, --help       show this help and exit\n"
+                "  -V, --version    show version and exit\n"
+                "\n"
+                "If stdout is not a terminal and no mode is given, a single plain-text\n"
+                "snapshot is printed - so `llama-stats URL | grep tok` just works.\n"
+                "\n"
+                "Endpoints used: GET /health /props /slots /metrics /lora-adapters.\n"
+                "/metrics requires the server to run with --metrics; everything else works\n"
+                "without it. The tool never writes to the server.\n"
+                "\n"
+                "Exit status: 0 ok, 1 server unreachable, 2 usage error.\n",
+                VERSION);
     }
 
     struct Options {
@@ -118,49 +118,51 @@ namespace {
         if (const char* e = getenv("LLAMA_STATS_URL")) o.url = e;
         if (const char* e = getenv("LLAMA_STATS_API_KEY")) o.api_key = e;
         if (o.url.empty()) o.url = "http://127.0.0.1:8080";
+            bool url_from_cli = false; // a URL given as argument overrides the env default
 
-        for (int i = 1; i < argc; i++) {
-            std::string a = argv[i];
-            auto need_value = [&](const char* name) -> const char* {
-                if (i + 1 >= argc) {
-                    err = std::string("option ") + name + " requires a value";
-                    return nullptr;
+            for (int i = 1; i < argc; i++) {
+                std::string a = argv[i];
+                auto need_value = [&](const char* name) -> const char* {
+                    if (i + 1 >= argc) {
+                        err = std::string("option ") + name + " requires a value";
+                        return nullptr;
+                    }
+                    return argv[++i];
+                };
+                if (a == "-h" || a == "--help") { usage(stdout); exit(0); }
+                if (a == "-V" || a == "--version") { printf("llama-stats %s\n", VERSION); exit(0); }
+                else if (a == "--url") { const char* v = need_value("--url"); if (!v) return false; o.url = v; url_from_cli = true; }
+                else if (a == "--api-key") { const char* v = need_value("--api-key"); if (!v) return false; o.api_key = v; }
+                else if (a == "--interval") {
+                    const char* v = need_value("--interval"); if (!v) return false;
+                    o.interval = atof(v);
+                    if (o.interval < 0.1) { err = "--interval must be >= 0.1"; return false; }
                 }
-                return argv[++i];
-            };
-            if (a == "-h" || a == "--help") { usage(stdout); exit(0); }
-            if (a == "-V" || a == "--version") { printf("llama-stats %s\n", VERSION); exit(0); }
-            else if (a == "--url") { const char* v = need_value("--url"); if (!v) return false; o.url = v; }
-            else if (a == "--api-key") { const char* v = need_value("--api-key"); if (!v) return false; o.api_key = v; }
-            else if (a == "--interval") {
-                const char* v = need_value("--interval"); if (!v) return false;
-                o.interval = atof(v);
-                if (o.interval < 0.1) { err = "--interval must be >= 0.1"; return false; }
-            }
-            else if (a == "--window") {
-                const char* v = need_value("--window"); if (!v) return false;
-                o.window = atof(v);
-                if (o.window < 0.5) { err = "--window must be >= 0.5"; return false; }
-            }
-            else if (a == "--timeout") {
-                const char* v = need_value("--timeout"); if (!v) return false;
-                o.timeout = atol(v);
-                if (o.timeout < 1) { err = "--timeout must be >= 1"; return false; }
-            }
-            else if (a == "--json") o.json = true;
-            else if (a == "--plain") o.plain = true;
-            else if (a == "--watch") o.watch = true;
-            else if (a == "--no-color") o.color = false;
-            else if (!a.empty() && a[0] == '-') { err = "unknown option: " + a; return false; }
-            else {
-                if (!o.url.empty() && o.url != "http://127.0.0.1:8080") {
-                    err = "more than one URL given";
-                    return false;
+                else if (a == "--window") {
+                    const char* v = need_value("--window"); if (!v) return false;
+                    o.window = atof(v);
+                    if (o.window < 0.5) { err = "--window must be >= 0.5"; return false; }
                 }
-                o.url = a;
+                else if (a == "--timeout") {
+                    const char* v = need_value("--timeout"); if (!v) return false;
+                    o.timeout = atol(v);
+                    if (o.timeout < 1) { err = "--timeout must be >= 1"; return false; }
+                }
+                else if (a == "--json") o.json = true;
+                else if (a == "--plain") o.plain = true;
+                else if (a == "--watch") o.watch = true;
+                else if (a == "--no-color") o.color = false;
+                else if (!a.empty() && a[0] == '-') { err = "unknown option: " + a; return false; }
+                else {
+                    if (url_from_cli) {
+                        err = "more than one URL given";
+                        return false;
+                    }
+                    o.url = a;
+                    url_from_cli = true;
+                }
             }
-        }
-        return true;
+            return true;
     }
 
     // One-shot plain-text snapshot.
