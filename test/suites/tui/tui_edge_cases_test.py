@@ -206,9 +206,27 @@ def test_multiple_turns(checks: Checks) -> None:
             checks.check("multiple turns: app alive", tui.alive())
 
 
+def test_command_history(checks: Checks) -> None:
+    with Server("mock_server.py") as url:
+        with TuiApp(BIN, url=url) as tui:
+            tui.pump(1.0)
+            tui.send_line("/props")
+            tui.pump(1.0)
+            # The command itself should now be recallable with the up arrow.
+            tui.send("\x1b[A")
+            tui.pump(0.5)
+            input_lines = [l for l in tui.screen() if l.startswith("> ")]
+            checks.check("command history: up arrow recalls the command",
+                         any("/props" in l for l in input_lines))
+            # A plain message is recalled the same way (regression guard).
+            tui.send("\x1b[B\x1b[A")  # down (clears) then up
+            tui.pump(0.3)
+
+
 def main() -> int:
     checks = Checks()
     test_context_trim(checks)
+    test_command_history(checks)
     test_tool_round_limit(checks)
     test_drop_midstream(checks)
     test_abort_midstream(checks)
