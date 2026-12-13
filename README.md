@@ -136,6 +136,7 @@ Individual suites (start the servers first, see below):
 | `test/tui_live_rate_test.py`  | live tokens/s tracks the present speed (reasoning → answer transition) |
 | `test/tui_tools_format_test.py` | `/tools` output: descriptions cut to 2 lines, ellipsised, no dangling dash |
 | `test/tui_tools_call_test.py` | `/tools` grouping (servers → tools) and direct tool calls with parameter prompts |
+| `test/tui_tools_legacy_test.py` | `/tools` on older llama.cpp builds without the `mcp_server` field (servers derived from `<server>_<tool>` names) |
 | `test/stress_pty_test.py`     | measures the render rate while streaming (needs `stress_server.py`) |
 
 Helper servers (started by `run_all_tests.sh`):

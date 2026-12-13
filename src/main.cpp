@@ -923,7 +923,27 @@ static void tool_prompt_enter(const std::string& value) {
 // /tools <server> <tool> -> call the tool directly: the parameter schema is
 //                           handed to the UI thread, which asks for one value
 //                           per parameter, then executes via POST /tools.
-// Tools without an "mcp_server" field are the built-in ones.
+// Tools of type "mcp" (or with an "mcp_server" field) belong to an MCP
+// server; everything else is built-in.
+
+// The MCP server a tool belongs to, or "" for built-in server tools.
+// Newer llama.cpp builds name it in the "mcp_server" field. Older builds
+// only mark the tool as "type": "mcp" and name it "<server>_<tool>", so the
+// server is derived from the name prefix up to the first underscore (that
+// guess is wrong only when the server's own name contains an underscore -
+// which is exactly why newer builds add the field).
+static std::string mcp_server_of(const mj::Value& e) {
+    if (const mj::Value* m = e.find("mcp_server")) {
+        std::string ms = m->as_string();
+        if (!ms.empty()) return ms;
+    }
+    std::string type = e.find("type") ? e.find("type")->as_string() : "";
+    if (type != "mcp") return "";
+    std::string name = e.find("tool") ? e.find("tool")->as_string() : "";
+    size_t us = name.find('_');
+    if (us != std::string::npos && us > 0) return name.substr(0, us);
+    return "(unknown)"; // type "mcp" but no "<server>_<tool>" name to go by
+}
 static void job_tools(const std::string& server, const std::string& tool) {
     HttpResult r = http_request(get_url() + "/tools", "GET", "", auth_headers(), g_http_timeout, is_aborted);
     if (!r.ok()) {
@@ -937,13 +957,13 @@ static void job_tools(const std::string& server, const std::string& tool) {
             return;
         }
 
-        // Grouping level 1: the MCP servers (by their "mcp_server" field).
-        // Tools without that field are collected under "built-in".
+        // Grouping level 1: the MCP servers (by "mcp_server" field, or derived
+        // from the "<server>_<tool>" name on older servers). Tools that belong
+        // to no MCP server are collected under "built-in".
         std::map<std::string, std::vector<const mj::Value*>> servers;
         std::vector<const mj::Value*> builtin;
         for (const auto& e : v.arr) {
-            std::string ms;
-            if (const mj::Value* m = e.find("mcp_server")) ms = m->as_string();
+            std::string ms = mcp_server_of(e);
             if (ms.empty()) builtin.push_back(&e);
             else servers[ms].push_back(&e);
         }
@@ -1000,7 +1020,9 @@ static void job_tools(const std::string& server, const std::string& tool) {
         const mj::Value* entry = nullptr;
         for (const mj::Value* e : *group) {
             std::string name = e->find("tool") ? e->find("tool")->as_string() : std::string();
-            if (name == tool) { entry = e; break; }
+            // Accept the tool's full ID ("lightpanda_goto") as well as the bare
+            // name behind the server prefix ("goto").
+            if (name == tool || name == server + "_" + tool) { entry = e; break; }
         }
         if (!entry) {
             push_line("Unknown tool: " + server + "." + tool, 31);
