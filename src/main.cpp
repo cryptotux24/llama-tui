@@ -1681,7 +1681,7 @@ static const HelpEntry kHelpCommands[] = {
     {"/props",    "show props"},
     {"/connect",  "reconnect, optionally to a new URL: /connect http://host:port"},
     {"/set",      "override a setting at runtime: /set MAX_TOOL_ROUNDS=123"},
-    {"/run",      "queue a prompt: /run <prompt> (each runs in a fresh chat)"},
+    {"/run",      "queue a prompt: /run <prompt> (each runs in a fresh chat); a multi-line paste queues one prompt per line"},
     {"/queue",    "list queued prompts; /queue rm <n> removes one"},
     {"/clear",    "delete chat history, queue and screen"},
     {"/quit",     "exit the app"},
@@ -1699,7 +1699,7 @@ static const HelpEntry kHelpKeys[] = {
     {"DEL",                 "delete codepoint at cursor"},
     {"PGUP/PGDN",           "scroll the chat"},
     {"CTRL+L",              "redraw the screen"},
-    {"(paste)",             "multi-line paste stays one message (newline shown as ¶)"},
+    {"(paste)",             "multi-line paste stays one message (newline shown as ¶); a paste starting with /run queues one prompt per line"},
 };
 
 static std::string help_row(const HelpEntry& e) {
@@ -2029,6 +2029,48 @@ static void submit() {
     if (text.empty()) {
         g_input.clear();
         g_input_pos = 0;
+        return;
+    }
+
+    // Multi-line paste starting with /run: each line is its own command, so
+    // one paste queues many prompts at once (instead of one big message).
+    // Lines may carry their own "/run " prefix or be bare prompts.
+    if (text.size() > 4 && text.compare(0, 4, "/run") == 0 &&
+        (text[4] == ' ' || text[4] == '\n') && text.find('\n') != std::string::npos) {
+        if (g_connecting.load()) { add_line("Connecting - please wait.", 33); return; }
+        if (!g_connected.load()) {
+            add_line("Not connected. Run /connect to (re)connect.", 31);
+            return;
+        }
+        if (g_tool_prompt.active) {
+            add_line("Already collecting values for " + g_tool_prompt.server + "." +
+                     g_tool_prompt.tool + " (CTRL+C cancels).", 33);
+            return;
+        }
+        std::vector<std::string> lines;
+        size_t start = 0;
+        while (true) {
+            size_t nl = text.find('\n', start);
+            if (nl == std::string::npos) {
+                lines.push_back(text.substr(start));
+                break;
+            }
+            lines.push_back(text.substr(start, nl - start));
+            start = nl + 1;
+        }
+        for (const std::string& raw : lines) {
+            std::string line = trim_ws(raw);
+            if (line.empty() || line == "/run") continue; // nothing to queue
+            std::string prompt = (line.compare(0, 5, "/run ") == 0)
+                ? trim_ws(line.substr(5)) : line;
+            if (prompt.empty()) continue;
+            if (g_history.empty() || g_history.back() != "/run " + prompt)
+                g_history.push_back("/run " + prompt);
+            run_command("/run " + prompt);
+        }
+        g_input.clear();
+        g_input_pos = 0;
+        g_hist_idx = -1;
         return;
     }
 
