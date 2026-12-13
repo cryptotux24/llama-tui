@@ -96,25 +96,6 @@ namespace {
         return P.dim(out);
     }
 
-    // Sparkline from samples, using eighth-block characters.
-    std::string sparkline(const std::vector<double>& vals, int max_len, const Painter& P) {
-        if (vals.empty()) return "";
-        std::vector<double> v(vals.end() - std::min((size_t)max_len, vals.size()), vals.end());
-        double mx = 0.0;
-        for (double x : v) mx = std::max(mx, x);
-        if (mx <= 0.0) mx = 1.0;
-        static const char* blocks = "\xe2\x96\x81\xe2\x96\x82\xe2\x96\x83\xe2\x96\x84"
-                                    "\xe2\x96\x85\xe2\x96\x86\xe2\x96\x87\xe2\x96\x88";
-        // blocks are 3-byte UTF-8 sequences; index 0..7
-        std::string out;
-        for (double x : v) {
-            int idx = (int)(x / mx * 7.0 + 0.5);
-            idx = std::min(7, std::max(0, idx));
-            out += blocks + idx * 3;
-        }
-        return P.green(out);
-    }
-
     // Progress bar: filled blocks + light shade, colored by load.
     std::string bar(double frac, int width, const Painter& P) {
         frac = std::min(1.0, std::max(0.0, frac));
@@ -241,7 +222,7 @@ std::string build_frame(const Snapshot& s, const RenderOpts& o) {
     // without --metrics. Cumulative stats are added when /metrics responds.
     req(section("LIVE", W, P));
 
-    // generation throughput: cumulative (needs --metrics) + live rate + sparkline
+    // generation throughput: cumulative (needs --metrics) + live rate
     std::string gen;
     if (s.has_metrics && s.gen_tps_avg > 0.0) {
         gen += P.bold(fmt_tok_s(s.gen_tps_avg)) + "  ";
@@ -251,9 +232,6 @@ std::string build_frame(const Snapshot& s, const RenderOpts& o) {
     } else if (gen.empty()) {
         gen = P.dim("-");
     }
-    int spark_len = std::max(10, std::min(48, W - 56));
-    std::string spark = sparkline(s.sparkline, spark_len, P);
-    if (!spark.empty()) gen += "  " + spark;
     req(kv("gen", gen, P));
 
     req(kv("req", fmt_num(s.requests_processing) + " processing  \xc2\xb7  " +

@@ -80,7 +80,6 @@ struct Snapshot {
     double spec_accept_ratio = -1.0; // accepted/draft, -1 when n/a
     double live_tps = 0.0;       // generation rate over the sliding window
     bool has_live = false;       // at least two samples in the window
-    std::vector<double> sparkline; // recent live_tps samples (oldest first)
 
     // Machine-readable merge of everything (for --json)
     mj::Value to_json(const std::string& server) const;
@@ -110,8 +109,6 @@ private:
     // generating does not report a rate diluted by idle time.
     struct HistSample { double t; long decoded; bool processing; };
     std::map<long, std::deque<HistSample>> slot_history_;
-    // Recent live generation rates, oldest first (capped).
-    std::deque<double> gen_hist_;
 };
 
 // Format helpers shared by the plain-text and TUI renderers.

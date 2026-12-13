@@ -183,12 +183,6 @@ Snapshot Collector::collect() {
             s.has_live = s.live_tps > 0.0;
         }
     }
-    if (s.has_live) {
-        gen_hist_.push_back(s.live_tps);
-        while (gen_hist_.size() > 96) gen_hist_.pop_front();
-        s.sparkline.assign(gen_hist_.begin(), gen_hist_.end());
-    }
-
     // --- /metrics (optional; needs server --metrics) ---------------------
     HttpResult m = get("/metrics");
     if (m.ok()) {
