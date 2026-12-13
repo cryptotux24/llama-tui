@@ -2,8 +2,8 @@
 """Comprehensive edge-case tests for llama-tui.
 
 Covers the paths the basic suites do not: context trimming, the tool-round
-limit, a connection dropped mid-stream, Ctrl+C during a stream, resize during
-a stream, connection failure, env-var edge cases and /connect edge cases.
+limit, a connection dropped mid-stream, Ctrl+C aborting mid-stream, resize
+during a stream, connection failure, env-var edge cases and /connect edge cases.
 
 Requires the helper servers on ports 8094-8098 (see test/)."""
 import os
@@ -69,7 +69,7 @@ class Tui:
 
     def close(self):
         try:
-            os.write(self.fd, b"\x03")
+            os.write(self.fd, b"/quit\n")  # Ctrl+C only aborts now; /quit exits
             self.pump(0.5)
         except OSError:
             pass
@@ -117,13 +117,14 @@ def test_tool_round_limit():
     txt = t.text()
     check("tool-round limit: limit message shown",
           "Tool round limit (3) reached" in txt)
-    # Each frame is a full-screen redraw, so a line is repeated in every frame
-    # it is visible. Count within a single frame: the maximum number of
-    # "Tool call: tick" lines on screen at once must be exactly 3.
-    frames = txt.split("\x1b[H")
-    max_in_frame = max((f.count("Tool call: tick") for f in frames), default=0)
+    # Reconstruct the final screen (works with full redraws as well as diff
+    # rendering) and count the "Tool call: tick" lines on it: exactly 3.
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    from tui_screen import screen_lines
+    lines = screen_lines(txt, ROWS, COLS)
+    n_ticks = sum(1 for l in lines if "Tool call: tick" in l)
     check("tool-round limit: tool executed exactly 3 times",
-          max_in_frame == 3)
+          n_ticks == 3)
     t.close()
 
 
@@ -146,25 +147,23 @@ def test_drop_midstream():
     t.close()
 
 
-# ---------------------------------------------------------------- 4. Ctrl+C during a stream
-def test_shutdown_midstream():
+# ---------------------------------------------------------------- 4. Ctrl+C aborts mid-stream
+def test_abort_midstream():
     t = Tui(env={"LLAMA_TUI_URL": "http://127.0.0.1:8098"})
     t.pump(1.0)
     t.send("go\n")          # stress server streams ~6 s
     t.pump(1.0)             # interrupt mid-stream
-    t.send("\x03")          # Ctrl+C
+    t.send("\x03")          # Ctrl+C -> abort the generation, app stays up
     t.pump(2.0)
-    # the process should have exited on its own
-    try:
-        pid, status = os.waitpid(t.pid, os.WNOHANG)
-        exited = pid != 0
-    except ChildProcessError:
-        exited = True
-    check("shutdown mid-stream: app exits cleanly on Ctrl+C", exited)
-    try:
-        os.close(t.fd)
-    except OSError:
-        pass
+    txt = t.text()
+    check("abort mid-stream: generation aborted", "Generation aborted." in txt)
+    check("abort mid-stream: app still alive", t.alive())
+    # still usable afterwards
+    t.send("/props\n")
+    t.pump(1.0)
+    check("abort mid-stream: still usable (/props works)",
+          "stress.gguf" in t.text())
+    t.close()
 
 
 # ---------------------------------------------------------------- 5. resize during a stream
@@ -273,7 +272,7 @@ if __name__ == "__main__":
     test_context_trim()
     test_tool_round_limit()
     test_drop_midstream()
-    test_shutdown_midstream()
+    test_abort_midstream()
     test_resize_midstream()
     test_connection_failure()
     test_env_edge_cases()

@@ -22,6 +22,7 @@ if pid == 0:
 fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
 
 out = []
+all_out = []  # full stream since startup, for screen reconstruction
 def pump(duration):
     end = time.time() + duration
     while time.time() < end:
@@ -31,12 +32,17 @@ def pump(duration):
                 data = os.read(fd, 1 << 20)
                 if not data:
                     return
-                out.append(data.decode("utf-8", "replace"))
+                s = data.decode("utf-8", "replace")
+                out.append(s)
+                all_out.append(s)
             except OSError:
                 return
 
 def text():
     return "".join(out)
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from tui_screen import screen_lines
 
 SPINNER = "\u280b\u2819\u2839\u2838\u283c\u2834\u2826\u2827"
 
@@ -51,9 +57,14 @@ ok_spinner = any(c in t for c in SPINNER)
 ok_busy_state = "working" in t
 
 # --- engine perf stats (mock has /metrics; perf thread polls every 2 s)
+# The TUI uses diff rendering: a row is only re-emitted when it changes, and
+# the mock's metrics are static, so consecutive idle polls emit nothing new.
+# Check the reconstructed screen (from the full stream) instead of the raw
+# window: the perf bar shows "engine: ..." if any poll produced it.
 out.clear()
 pump(2.5)
-ok_engine = "engine:" in text() and "t/s" in text()
+_engine_screen = "\n".join(screen_lines("".join(all_out), rows, cols))
+ok_engine = "engine:" in _engine_screen and "t/s" in _engine_screen
 
 # --- /connect <url> to the stress server
 out.clear()
@@ -102,7 +113,7 @@ ok_scroll = ("msg0" in t_after) or ("msg1" in t_after)
 os.write(fd, b"\x1b[6~")  # PGDN
 pump(0.4)
 
-os.write(fd, b"\x03")
+os.write(fd, b"/quit\n")  # Ctrl+C only aborts now; /quit exits
 pump(0.5)
 try:
     os.waitpid(pid, os.WNOHANG)

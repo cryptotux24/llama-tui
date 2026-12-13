@@ -40,7 +40,7 @@ for i in range(20):
 # the app must still work after all that trimming
 os.write(fd, b"still works\n")
 pump(2.0)
-os.write(fd, b"\x03")
+os.write(fd, b"/quit\n")  # Ctrl+C only aborts now; /quit exits
 pump(0.5)
 try:
     os.waitpid(pid, os.WNOHANG)

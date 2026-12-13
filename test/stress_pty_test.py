@@ -2,8 +2,9 @@
 """Measures how fast llama-tui renders streamed tokens.
 
 Starts the TUI in a pty, sends a chat message, and records timestamps of
-every full-screen redraw (ESC[H) while the stress server streams tokens.
-Reports: frames/s during streaming, and whether all tokens arrived.
+every row rewrite (ESC[2K, emitted once per changed row) while the stress
+server streams tokens. Reports: rewrite rate during streaming, total output
+bytes, and whether all tokens arrived.
 """
 import os
 import pty
@@ -47,7 +48,7 @@ os.write(fd, b"go\n")
 
 pump(8.0)  # let the stream finish
 
-os.write(fd, b"\x03")
+os.write(fd, b"/quit\n")  # Ctrl+C only aborts now; /quit exits
 pump(0.5)
 try:
     os.waitpid(pid, os.WNOHANG)
@@ -55,18 +56,18 @@ except ChildProcessError:
     pass
 os.close(fd)
 
-frames = [(t, d.count(b"\x1b[H")) for t, d in events]
-total_frames = sum(f for _, f in frames)
+rewrites = [(t, d.count(b"\x1b[2K")) for t, d in events]
+total_rewrites = sum(f for _, f in rewrites)
 text = b"".join(d for _, d in events).decode("utf-8", "replace")
 
 last_tok = "tok%d " % (ntok - 1)
-print("total redraws: %d" % total_frames)
+print("total row rewrites: %d" % total_rewrites)
 print("output bytes: %d" % len(text))
 print("has last token (%s): %s" % (last_tok, last_tok in text))
 
-# frame rate in the 2s window after sending
-win = [(t, f) for t, f in frames if t_send + 0.3 <= t <= t_send + 2.3]
+# rewrite rate in the 2s window after sending
+win = [(t, f) for t, f in rewrites if t_send + 0.3 <= t <= t_send + 2.3]
 if win:
     dur = win[-1][0] - win[0][0]
     fr = sum(f for _, f in win)
-    print("frames in 2s window after send: %d (%.1f fps)" % (fr, fr / max(dur, 1e-9)))
+    print("row rewrites in 2s window after send: %d (%.1f/s)" % (fr, fr / max(dur, 1e-9)))

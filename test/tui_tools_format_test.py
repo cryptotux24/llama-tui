@@ -1,7 +1,14 @@
 #!/usr/bin/env python3
-"""Regression test for /tools formatting: long descriptions must be cut to at
-most 2 lines and ellipsised, short ones shown in full, and tools without a
-description must not show a dangling " - "."""
+"""Regression test for the /tools drill-down and its formatting.
+
+/tools            lists the tool sources (MCP servers + built-in tools) with
+                  their tool counts.
+/tools <source>   lists the tools of that source.
+
+Formatting of the tool entries: long descriptions must be cut to at most 2
+lines and ellipsised, short ones shown in full, and tools without a
+description must not show a dangling " - ".
+"""
 import os
 import pty
 import sys
@@ -36,9 +43,13 @@ def pump(d):
                 return
 
 pump(1.0)
-os.write(fd, b"/tools\n")
-pump(1.5)
-os.write(fd, b"\x03")
+os.write(fd, b"/tools\n")             # -> list the sources
+pump(1.2)
+os.write(fd, b"/tools lightpanda\n")  # -> the MCP server's tools
+pump(1.2)
+os.write(fd, b"/tools server\n")      # -> the built-in tools
+pump(1.2)
+os.write(fd, b"/quit\n")  # Ctrl+C only aborts now; /quit exits
 pump(0.5)
 try:
     os.waitpid(pid, os.WNOHANG)
@@ -47,12 +58,19 @@ except ChildProcessError:
 os.close(fd)
 
 import re
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from tui_screen import screen_lines
+
+# Reconstruct the final screen from the output stream: works regardless of
+# whether the TUI redraws the whole screen every frame or only changed rows.
 text = "".join(out)
-frame = text.split("\x1b[H")[-1]
-clean = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", frame)
+clean = "\n".join(screen_lines(text, 30, 100))
 
 checks = {
-    "header shown": "Available server tools (4):" in clean,
+    "source list header": "Tool sources (2):" in clean,
+    "mcp server listed with count": "lightpanda (2 tools)" in clean,
+    "built-in tools listed with count": "server (2 tools)" in clean,
+    "mcp tools listed after drill-down": "lightpanda_goto [mcp]" in clean,
     "short description shown in full": "Return the current server time." in clean,
     "long description ellipsised": "\u2026" in clean,
     "long description tail cut off": TAIL_PHRASE not in clean,

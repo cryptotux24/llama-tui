@@ -45,7 +45,7 @@ def pump(duration):
 pump(1.0)
 os.write(fd, b"go\n")
 pump(7.0)  # reasoning (~2 s) + answer (~2 s) + margin
-os.write(fd, b"\x03")
+os.write(fd, b"/quit\n")  # Ctrl+C only aborts now; /quit exits
 pump(0.5)
 try:
     os.waitpid(pid, os.WNOHANG)

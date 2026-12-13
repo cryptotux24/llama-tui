@@ -35,6 +35,8 @@ run test/tui_edge_cases_test.py
 run test/tui_scrollback_cap_test.py
 run test/tui_live_rate_test.py
 run test/tui_tools_format_test.py
+run test/tui_idle_silence_test.py
+run test/tui_set_test.py
 
 echo
 echo "=== streaming speed (render rate while 241 tok/s stream) ==="

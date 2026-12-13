@@ -13,14 +13,19 @@
 #include <cerrno>
 #include <chrono>
 #include <algorithm>
+#include <atomic>
 
 // Configurable timeouts (set via http_set_* below, e.g. from environment
-// variables in main()). Defaults match the previous hardcoded values.
-static long g_connect_timeout_sec = 30;
-static long g_sse_deadline_sec = 1800;
+// variables in main() or the /set command). Atomic because /set may update
+// them while requests are in flight. Defaults match the previous hardcoded
+// values.
+static std::atomic<long> g_connect_timeout_sec{30};
+static std::atomic<long> g_sse_deadline_sec{1800};
 
 void http_set_connect_timeout(long sec) { if (sec > 0) g_connect_timeout_sec = sec; }
 void http_set_sse_deadline(long sec) { if (sec > 0) g_sse_deadline_sec = sec; }
+long http_connect_timeout() { return g_connect_timeout_sec; }
+long http_sse_deadline() { return g_sse_deadline_sec; }
 
 namespace {
 

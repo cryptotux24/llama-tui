@@ -23,11 +23,11 @@ TOOLS = [
      "definition": {"type": "function", "function": {
          "name": "get_time", "description": "Return the current server time.",
          "parameters": {"type": "object", "properties": {}}}}},
-    {"tool": "lightpanda_acceptCookies", "type": "mcp",
+    {"tool": "lightpanda_acceptCookies", "type": "mcp", "mcp_server": "lightpanda",
      "definition": {"type": "function", "function": {
          "name": "lightpanda_acceptCookies", "description": LONG_DESC,
          "parameters": {"type": "object", "properties": {}}}}},
-    {"tool": "lightpanda_goto", "type": "mcp",
+    {"tool": "lightpanda_goto", "type": "mcp", "mcp_server": "lightpanda",
      "definition": {"type": "function", "function": {
          "name": "lightpanda_goto",
          "description": "Navigate the current page to a URL. Returns the HTTP status "

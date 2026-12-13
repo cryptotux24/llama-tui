@@ -88,7 +88,9 @@ llama-server -m model.gguf --jinja --tools all --metrics
 | Key / Command        | Action                                        |
 |----------------------|-----------------------------------------------|
 | `ENTER`              | send message                                  |
-| `CTRL+C`             | exit the app                                  |
+| `CTRL+C`             | abort the current processing                  |
+| `CTRL+D`             | exit the app (when the input line is empty)   |
+| `/quit`              | exit the app                                  |
 | `←` / `→`            | move cursor in the input line                 |
 | `↑` / `↓`            | previous/next input (history)                 |
 | `HOME` / `END`, `CTRL+A` / `CTRL+E` | cursor to start/end of input |

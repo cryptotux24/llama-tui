@@ -58,7 +58,7 @@ ok_hist = "> Hallo" in text
 # Overflow-Marker muss erscheinen
 ok_marker = "older messages above" in text
 
-os.write(fd, b"\x03")
+os.write(fd, b"/quit\n")  # Ctrl+C only aborts now; /quit exits
 pump(0.5)
 try:
     os.waitpid(pid, os.WNOHANG)

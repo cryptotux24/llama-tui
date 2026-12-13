@@ -64,7 +64,7 @@ pump(0.7)
 try:
     pid_done, status = os.waitpid(pid, os.WNOHANG)
     if not pid_done:
-        os.write(fd, b"\x03")
+        os.write(fd, b"/quit\n")  # Ctrl+C only aborts now; /quit exits
         pump(0.5)
         pid_done, status = os.waitpid(pid, 0)
 except ChildProcessError:
@@ -76,7 +76,7 @@ os.close(fd)
 checks = {
     "Title": "llama-tui" in text,
     "Connected": "Connected" in text,
-    "Tools shown": "get_time" in text and "echo" in text,
+    "Tools shown": "Tool sources" in text and "server (2 tools)" in text,
     "Props shown": "mock-model-Q4_K_M.gguf" in text,
     "Metrics shown": "llamacpp:prompt_tokens_total" in text,
     "Tool call executed": "Tool call" in text,

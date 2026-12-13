@@ -33,6 +33,7 @@
 #include <deque>
 #include <fcntl.h>
 #include <functional>
+#include <map>
 #include <mutex>
 #include <poll.h>
 #include <string>
@@ -111,12 +112,18 @@ static void drain_wake_pipe() {
     while (read(g_wake_pipe[0], buf, sizeof(buf)) > 0) {}
 }
 
-// Configurable limits/timeouts (overridable via environment variables, read
-// once in main() before any thread starts). Defaults in parentheses.
-static long g_http_timeout = 10;      // info fetches: /props, /v1/models, /tools, /metrics (10 s)
-static long g_tool_timeout = 120;     // tool execution via POST /tools (120 s)
-static int g_max_tool_rounds = 50;    // tool-call rounds per chat turn (50)
-static size_t g_scrollback = 50000;   // max chat lines kept in the scrollback (50000; 0 = unlimited)
+// Configurable limits/timeouts (from environment variables, overridable at
+// runtime via /set). Atomic because the UI thread, chat worker, aux worker and
+// perf thread read them while /set may update them. Defaults in parentheses.
+static std::atomic<long> g_http_timeout{10};      // info fetches: /props, /v1/models, /tools, /metrics (10 s)
+static std::atomic<long> g_tool_timeout{120};     // tool execution via POST /tools (120 s)
+static std::atomic<int> g_max_tool_rounds{50};    // tool-call rounds per chat turn (50)
+static std::atomic<size_t> g_scrollback{50000};   // max chat lines kept in the scrollback (50000; 0 = unlimited)
+
+// API key (from LLAMA_TUI_API_KEY, overridable via /set API_KEY=...). Mutex-
+// protected because std::string is not atomic; auth_headers() reads it.
+static std::mutex g_api_key_mtx;
+static std::string g_api_key;
 
 // Minimum time between two full redraws (frame pacing). Without it the UI
 // would render once per token (250+ fps), flooding slow terminals.
@@ -162,8 +169,8 @@ static void push_line(const std::string& text, int fg = 37, bool bold = false) {
 
 static HttpHeaderList auth_headers() {
     HttpHeaderList h;
-    const char* k = std::getenv("LLAMA_TUI_API_KEY");
-    if (k && *k) h.push_back({"Authorization", std::string("Bearer ") + k});
+    std::lock_guard<std::mutex> l(g_api_key_mtx);
+    if (!g_api_key.empty()) h.push_back({"Authorization", std::string("Bearer ") + g_api_key});
     return h;
 }
 
@@ -484,6 +491,11 @@ static std::string input_display(const std::string& s) {
     return out;
 }
 
+// Styled rows of the last frame, for diff rendering. Rewriting rows the
+// user has selected makes the terminal drop the selection, so render() only
+// emits rows whose content actually changed since the previous frame.
+static std::vector<std::string> g_prev_frame;
+
 static void render() {
     int w, h;
     get_size(w, h);
@@ -577,13 +589,30 @@ static void render() {
     size_t start = cursor_cells >= avail ? cursor_cells - avail + 1 : 0;
     rows.push_back({"> " + slice_cells(disp, start, avail), 32, false, false, false});
 
-    std::string out = g_clear_screen ? "\x1b[2J\x1b[H" : "\x1b[H";
-    g_clear_screen = false;
+    // Diff render: position each row absolutely and only rewrite the rows
+    // that changed. A full redraw every frame (the spinner ticks and perf
+    // updates arrive several times a second) erases any mouse selection:
+    // terminals clear the selection as soon as the cells under it change.
+    std::vector<std::string> cur;
+    cur.reserve(rows.size());
     for (size_t i = 0; i < rows.size() && (int)i < h; i++) {
-        out += "\x1b[2K" + style_row(rows[i], (size_t)w);
-        if (i + 1 < rows.size()) out += "\r\n";
+        cur.push_back(style_row(rows[i], (size_t)w));
     }
-    out += "\x1b[K";
+    std::string out;
+    if (g_clear_screen) {
+        out += "\x1b[2J";
+        g_clear_screen = false;
+        g_prev_frame.clear();
+    }
+    for (size_t i = 0; i < cur.size(); i++) {
+        if (i < g_prev_frame.size() && g_prev_frame[i] == cur[i]) continue;
+        out += "\x1b[" + std::to_string(i + 1) + ";1H\x1b[2K" + cur[i];
+    }
+    // If the frame shrank (terminal got smaller), clear the leftover rows.
+    if (g_prev_frame.size() > cur.size()) {
+        out += "\x1b[" + std::to_string(cur.size() + 1) + ";1H\x1b[J";
+    }
+    g_prev_frame = std::move(cur);
     // "> " is 2 cells; cursor sits after prompt + visible input prefix
     int col = (int)(3 + (cursor_cells - start));
     if (col > w) col = w;
@@ -700,7 +729,7 @@ static void connect_job(bool startup) {
         (!si.build_info.empty() ? (" · build " + si.build_info) : "") +
         " · " + std::to_string(si.total_slots) + " slots" +
         " · n_ctx " + std::to_string(si.n_ctx), 32);
-        if (startup) push_line("/help for commands · ENTER send · CTRL+C exit", 90);
+        if (startup) push_line("/help for commands · ENTER send · CTRL+C abort · /quit exit", 90);
     } else {
         push_line("Connection failed: " + err, 31);
         if (startup) {
@@ -738,7 +767,78 @@ static void start_connect(bool startup) {
     }
 }
 
-static void job_tools() {
+// Render one tool entry: "  <name> [<type>] - <description>" with the
+// description wrapped to at most two lines (hanging indent, ellipsis on cut).
+static void push_tool_entry(const mj::Value& e, size_t w) {
+    std::string name = e.find("tool") ? e.find("tool")->as_string() : "?";
+    std::string type = e.find("type") ? e.find("type")->as_string() : "?";
+    std::string desc;
+    if (const mj::Value* def = e.find("definition")) {
+        if (const mj::Value* fn = def->find("function")) {
+            if (const mj::Value* d = fn->find("description")) desc = d->as_string();
+        }
+    }
+    // Collapse runs of whitespace (newlines, tabs, multiple spaces)
+    // into single spaces so the description wraps as one flowing text.
+    std::string flat;
+    flat.reserve(desc.size());
+    bool space_pending = false;
+    for (char c : desc) {
+        if (c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v') {
+            if (!flat.empty()) space_pending = true;
+        } else {
+            if (space_pending) { flat += ' '; space_pending = false; }
+            flat += c;
+        }
+    }
+    std::string prefix = "  " + name + " [" + type + "]";
+    if (flat.empty()) {
+        push_line(prefix, 36);
+        return;
+    }
+    prefix += " - ";
+    const size_t prefix_len = (size_t)cell_count(prefix);
+    // The description fills the rest of the first line; continuation
+    // lines are indented to line up under it (hanging indent).
+    const size_t desc_w = (w > prefix_len + 10) ? (w - prefix_len) : 10;
+    std::vector<std::string> dlines = wrap_text(flat, desc_w);
+    if (dlines.size() > 2) {
+        // Keep at most two lines; mark the cut with an ellipsis.
+        std::string l2 = dlines[1];
+        while (!l2.empty() && l2.back() == ' ') l2.pop_back();
+        if (cell_count(l2) + 1 > desc_w) l2 = trunc_width(l2, desc_w - 1);
+        dlines.resize(2);
+        dlines[1] = l2 + "\xE2\x80\xA6"; // …
+    }
+    push_line(prefix + dlines[0], 36);
+    if (dlines.size() > 1 && !dlines[1].empty()) {
+        push_line(std::string(prefix_len, ' ') + dlines[1], 36);
+    }
+}
+
+// The source a tool comes from: the MCP server name (the "mcp_server" field
+// llama-server adds for tools exposed via --mcp-servers-config), or - for
+// built-in tools - the tool's "type" (e.g. "server").
+static std::string tool_source(const mj::Value& e) {
+    if (const mj::Value* ms = e.find("mcp_server")) {
+        std::string s = ms->as_string();
+        if (!s.empty()) return s;
+    }
+    if (const mj::Value* ty = e.find("type")) {
+        std::string s = ty->as_string();
+        if (!s.empty()) return s;
+    }
+    return "unknown";
+}
+
+static std::string tool_count_label(size_t n) {
+    return std::to_string(n) + (n == 1 ? " tool" : " tools");
+}
+
+// /tools            -> list the tool sources (MCP servers, built-in tools)
+//                      with their tool counts.
+// /tools <source>   -> list the tools of that source.
+static void job_tools(const std::string& arg) {
     HttpResult r = http_request(get_url() + "/tools", "GET", "", auth_headers(), g_http_timeout, is_aborted);
     if (!r.ok()) {
         push_line("/tools failed: " + (r.error.empty() ? std::to_string(r.status) : r.error), 31);
@@ -750,57 +850,35 @@ static void job_tools() {
             push_line("No tools from server (start llama-server with --tools).", 33);
             return;
         }
-        push_line("Available server tools (" + std::to_string(v.arr.size()) + "):", 33, true);
         int tw, th;
         get_size(tw, th);
         // Same minimum as render(), so the pre-wrapped lines are not re-wrapped.
         const size_t w = (size_t)std::max(tw, 10);
-        for (const auto& e : v.arr) {
-            std::string name = e.find("tool") ? e.find("tool")->as_string() : "?";
-            std::string type = e.find("type") ? e.find("type")->as_string() : "?";
-            std::string desc;
-            if (const mj::Value* def = e.find("definition")) {
-                if (const mj::Value* fn = def->find("function")) {
-                    if (const mj::Value* d = fn->find("description")) desc = d->as_string();
-                }
+
+        // Group the tools by source (MCP server name, or type for built-ins).
+        std::map<std::string, std::vector<const mj::Value*>> groups;
+        for (const auto& e : v.arr) groups[tool_source(e)].push_back(&e);
+
+        if (arg.empty()) {
+            push_line("Tool sources (" + std::to_string(groups.size()) + "):", 33, true);
+            for (const auto& g : groups) {
+                push_line("  " + g.first + " (" + tool_count_label(g.second.size()) + ")" +
+                          "  -  /tools " + g.first, 36);
             }
-            // Collapse runs of whitespace (newlines, tabs, multiple spaces)
-            // into single spaces so the description wraps as one flowing text.
-            std::string flat;
-            flat.reserve(desc.size());
-            bool space_pending = false;
-            for (char c : desc) {
-                if (c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v') {
-                    if (!flat.empty()) space_pending = true;
-                } else {
-                    if (space_pending) { flat += ' '; space_pending = false; }
-                    flat += c;
-                }
-            }
-            std::string prefix = "  " + name + " [" + type + "]";
-            if (flat.empty()) {
-                push_line(prefix, 36);
-                continue;
-            }
-            prefix += " - ";
-            const size_t prefix_len = (size_t)cell_count(prefix);
-            // The description fills the rest of the first line; continuation
-            // lines are indented to line up under it (hanging indent).
-            const size_t desc_w = (w > prefix_len + 10) ? (w - prefix_len) : 10;
-            std::vector<std::string> dlines = wrap_text(flat, desc_w);
-            if (dlines.size() > 2) {
-                // Keep at most two lines; mark the cut with an ellipsis.
-                std::string l2 = dlines[1];
-                while (!l2.empty() && l2.back() == ' ') l2.pop_back();
-                if (cell_count(l2) + 1 > desc_w) l2 = trunc_width(l2, desc_w - 1);
-                dlines.resize(2);
-                dlines[1] = l2 + "\xE2\x80\xA6"; // …
-            }
-            push_line(prefix + dlines[0], 36);
-            if (dlines.size() > 1 && !dlines[1].empty()) {
-                push_line(std::string(prefix_len, ' ') + dlines[1], 36);
-            }
+            return;
         }
+
+        auto it = groups.find(arg);
+        if (it == groups.end()) {
+            push_line("Unknown tool source: " + arg, 31);
+            push_line("Available sources:", 33, true);
+            for (const auto& g : groups) {
+                push_line("  " + g.first + " (" + tool_count_label(g.second.size()) + ")", 36);
+            }
+            return;
+        }
+        push_line(arg + " (" + tool_count_label(it->second.size()) + "):", 33, true);
+        for (const mj::Value* e : it->second) push_tool_entry(*e, w);
     } catch (...) {
         push_line("/tools: invalid JSON", 31);
     }
@@ -898,9 +976,11 @@ static void perf_loop() {
     // Sliding window of (time_ms, chunks) samples for the live rate.
     std::deque<std::pair<long long, unsigned long long>> window;
     unsigned long long last_chunks = 0;
-    while (g_running && !g_abort.load()) {
+    // Only g_running stops this thread: Ctrl+C sets g_abort to cancel the
+    // current turn, but the app keeps running and the perf bar must stay live.
+    while (g_running) {
         std::this_thread::sleep_for(std::chrono::milliseconds(200));
-        if (!g_running || g_abort.load()) break;
+        if (!g_running) break;
         iter++;
 
         // Reset the window when not generating, so a new turn starts fresh.
@@ -1326,6 +1406,9 @@ static void chat_worker() {
     push_event({"done", "", mj::Value()});
     g_generating = false;
     g_busy = false;
+    // Clear the abort flag once the turn is over (it was set by Ctrl+C), so
+    // later commands and the next turn are not affected by it.
+    g_abort = false;
 }
 
 // ---------------------------------------------------------------- help
@@ -1337,10 +1420,11 @@ struct HelpEntry {
 
 static const HelpEntry kHelpCommands[] = {
     {"/help",     "show help"},
-    {"/tools",    "show tools"},
+    {"/tools",    "list tool sources; /tools <source> lists a source's tools"},
     {"/props",    "show props"},
     {"/metrics",  "show metrics"},
     {"/connect",  "reconnect, optionally to a new URL: /connect http://host:port"},
+    {"/set",      "override a setting at runtime: /set MAX_TOOL_ROUNDS=123"},
     {"/clear",    "delete chat history"},
     {"/quit",     "exit the app"},
     {"//text",    "send a message that starts with a slash (\"/text\")"},
@@ -1348,7 +1432,7 @@ static const HelpEntry kHelpCommands[] = {
 
 static const HelpEntry kHelpKeys[] = {
     {"ENTER",               "send message"},
-    {"CTRL+C",              "exit the app"},
+    {"CTRL+C",              "abort the current processing"},
     {"CTRL+D",              "exit the app (when the input line is empty)"},
     {"←/→",                 "move cursor in the input line"},
     {"↑/↓",                 "previous/next input (history)"},
@@ -1366,7 +1450,99 @@ static std::string help_row(const HelpEntry& e) {
 
 // ---------------------------------------------------------------- commands
 
-static void run_aux_command(void (*job)()) {
+// Parse a /set value as a non-negative integer. Returns false if the value is
+// not a plain integer (no trailing junk) or negative.
+static bool parse_set_long(const std::string& s, long& out) {
+    if (s.empty()) return false;
+    const char* start = s.c_str();
+    char* end = nullptr;
+    long n = std::strtol(start, &end, 10);
+    if (end == start || *end != '\0' || n < 0) return false;
+    out = n;
+    return true;
+}
+
+// Show all settings and their current values (used when /set has no argument).
+static void show_settings() {
+    add_line("Settings (change with /set NAME=value):", 33, true);
+    add_line("  URL             = " + get_url(), 36);
+    {
+        std::lock_guard<std::mutex> l(g_api_key_mtx);
+        add_line("  API_KEY         = " + (g_api_key.empty() ? std::string("(none)") : std::string("(set)")), 36);
+    }
+    add_line("  HTTP_TIMEOUT    = " + std::to_string(g_http_timeout.load()) + " s", 36);
+    add_line("  TOOL_TIMEOUT    = " + std::to_string(g_tool_timeout.load()) + " s", 36);
+    add_line("  MAX_TOOL_ROUNDS = " + std::to_string(g_max_tool_rounds.load()), 36);
+    add_line("  CONNECT_TIMEOUT = " + std::to_string(http_connect_timeout()) + " s", 36);
+    add_line("  SSE_TIMEOUT     = " + std::to_string(http_sse_deadline()) + " s", 36);
+    add_line("  SCROLLBACK      = " + std::to_string(g_scrollback.load()) +
+             (g_scrollback.load() == 0 ? " (unlimited)" : " lines"), 36);
+}
+
+// /set NAME=value - override a setting at runtime. NAME may carry the
+// LLAMA_TUI_ prefix and is case-insensitive. Numeric settings take effect on
+// the next use; URL reconnects; API_KEY applies to the next request.
+static void handle_set(const std::string& arg) {
+    if (arg.empty()) { show_settings(); return; }
+    size_t eq = arg.find('=');
+    if (eq == std::string::npos) {
+        add_line("Usage: /set NAME=value (e.g. /set MAX_TOOL_ROUNDS=123)", 33);
+        show_settings();
+        return;
+    }
+    std::string name = trim_ws(arg.substr(0, eq));
+    std::string value = trim_ws(arg.substr(eq + 1));
+    // Normalize: drop an optional LLAMA_TUI_ prefix, then uppercase.
+    if (name.size() > 10 && name.compare(0, 10, "LLAMA_TUI_") == 0) name = name.substr(10);
+    for (auto& c : name) c = (char)std::toupper((unsigned char)c);
+
+    if (name == "URL") {
+        if (g_busy.load()) { add_line("Busy - please wait for the current response.", 33); return; }
+        // Same normalization/validation as /connect.
+        std::string url = value;
+        if (url.compare(0, 7, "http://") != 0) url = "http://" + url;
+        while (url.size() > 7 && url.back() == '/') url.pop_back();
+        bool bad = url.size() <= 7;
+        for (size_t i = 7; i < url.size() && !bad; i++) {
+            unsigned char c = (unsigned char)url[i];
+            if (c <= 0x20 || c == 0x7F) bad = true;
+        }
+        if (bad) { add_line("Invalid URL: " + value + " (only http:// is supported)", 31); return; }
+        set_url(url);
+        add_line("URL set to " + url, 32);
+        add_line("Connecting to " + url + " ...", 90);
+        start_connect(false);
+        return;
+    }
+    if (name == "API_KEY") {
+        std::lock_guard<std::mutex> l(g_api_key_mtx);
+        g_api_key = value;
+        add_line(value.empty() ? "API_KEY cleared" : "API_KEY set", 32);
+        return;
+    }
+
+    bool numeric = (name == "HTTP_TIMEOUT" || name == "TOOL_TIMEOUT" || name == "MAX_TOOL_ROUNDS" ||
+                    name == "CONNECT_TIMEOUT" || name == "SSE_TIMEOUT" || name == "SCROLLBACK");
+    if (!numeric) { add_line("Unknown setting: " + name + " (see /help)", 31); return; }
+
+    long min_val = (name == "SCROLLBACK") ? 0 : 1; // SCROLLBACK 0 = unlimited
+    long n;
+    if (!parse_set_long(value, n) || n < min_val) {
+        add_line("Invalid value for " + name + ": '" + value + "' (expected a number >= " +
+                 std::to_string(min_val) + ")", 31);
+        return;
+    }
+    if (name == "HTTP_TIMEOUT") g_http_timeout = n;
+    else if (name == "TOOL_TIMEOUT") g_tool_timeout = n;
+    else if (name == "MAX_TOOL_ROUNDS") g_max_tool_rounds = (int)n;
+    else if (name == "CONNECT_TIMEOUT") http_set_connect_timeout(n);
+    else if (name == "SSE_TIMEOUT") http_set_sse_deadline(n);
+    else if (name == "SCROLLBACK") g_scrollback = (size_t)n;
+    add_line(name + " = " + std::to_string(n) +
+             ((name == "SCROLLBACK" && n == 0) ? " (unlimited)" : ""), 32);
+}
+
+static void run_aux_command(std::function<void()> job) {
     if (!g_connected.load()) {
         add_line("Not connected. Run /connect.", 31);
         return;
@@ -1401,7 +1577,18 @@ static void run_command(const std::string& cmd) {
         g_messages.clear();
         return;
     }
-    if (cmd == "/tools") { run_aux_command(job_tools); return; }
+    if (cmd == "/set" || cmd.compare(0, 5, "/set ") == 0) {
+        std::string arg = (cmd.size() > 5) ? trim_ws(cmd.substr(5)) : std::string();
+        handle_set(arg);
+        return;
+    }
+    if (cmd == "/tools" || cmd.compare(0, 7, "/tools ") == 0) {
+        // /tools           -> list the tool sources (MCP servers) with counts
+        // /tools <source>  -> list the tools of that source
+        std::string arg = (cmd.size() > 7) ? trim_ws(cmd.substr(7)) : std::string();
+        run_aux_command([arg] { job_tools(arg); });
+        return;
+    }
     if (cmd == "/props") { run_aux_command(job_props); return; }
     if (cmd == "/metrics") { run_aux_command(job_metrics); return; }
     if (cmd == "/connect" || cmd.compare(0, 9, "/connect ") == 0) {
@@ -1610,9 +1797,8 @@ static void handle_keys(const std::string& incoming) {
         unsigned char c = (unsigned char)data[i];
 
         if (g_in_paste) {
-            if (c == 3) { // Ctrl+C always works
-                g_abort = true;
-                g_running = 0;
+            if (c == 3) { // Ctrl+C: abort the current processing (don't exit)
+                if (g_busy.load()) g_abort = true;
                 continue;
             }
             if (c == 27) {
@@ -1670,9 +1856,13 @@ static void handle_keys(const std::string& incoming) {
             // other ESC <char> combinations: the ESC is dropped, the char handled normally
             continue;
         }
-        if (c == 3) { // Ctrl+C: exit the app
-            g_abort = true;
-            g_running = 0;
+        if (c == 3) { // Ctrl+C: abort the current processing (CTRL+D exits)
+            if (g_busy.load()) {
+                // The chat worker notices g_abort, stops the turn and resets it.
+                g_abort = true;
+            } else {
+                add_line("Nothing to abort.", 33);
+            }
             continue;
         }
         if (c == 1) { cur_home(); continue; }                        // Ctrl+A: cursor to start
@@ -1815,6 +2005,9 @@ static void print_usage() {
         "  LLAMA_TUI_SSE_TIMEOUT=     chat stream deadline in s (default 1800)\n"
         "  LLAMA_TUI_SCROLLBACK=      max chat lines kept (default 50000, 0=unlimited)\n"
         "\n"
+        "  All of these can be changed while running with /set NAME=value\n"
+        "  (NAME without the LLAMA_TUI_ prefix), e.g. /set MAX_TOOL_ROUNDS=123\n"
+        "\n"
         "Inside App:\n"
         "\n");
     for (const auto& e : kHelpCommands) printf("%s\n", help_row(e).c_str());
@@ -1858,6 +2051,7 @@ int main(int argc, char** argv) {
         long n = std::strtol(sb, &end, 10);
         if (end != sb && *end == '\0' && n >= 0) g_scrollback = (size_t)n; // 0 = unlimited
     }
+    if (const char* k = std::getenv("LLAMA_TUI_API_KEY")) g_api_key = k;
 
     bool have_url_arg = false;
     for (int i = 1; i < argc; i++) {
