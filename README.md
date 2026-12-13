@@ -16,8 +16,14 @@ A lean TUI chat client for [llama.cpp](https://github.com/ggml-org/llama.cpp)'s
   via `POST /tools` (`{"tool": ..., "params": {...}}`) and returns the result
   as a `role: "tool"` message. The conversation then continues automatically
   (up to `LLAMA_TUI_MAX_TOOL_ROUNDS` rounds, default 50).
-- **Activity indicator**: while the LLM is working, the status bar shows an
-  animated spinner ("⠋ working") – also while waiting for the first token.
+- **Activity indicator**: while the LLM is working, the bottom stats line
+  shows an animated spinner ("⠋ working") next to the performance stats –
+  also while waiting for the first token.
+- **Direct tool calls**: `/tools` lists the MCP servers with their tool
+  counts, `/tools <server>` lists a server's tools, and `/tools <server>
+  <tool>` calls a tool directly – the client asks for one value per parameter
+  (values are parsed as JSON when possible, otherwise taken as strings;
+  `CTRL+C` cancels).
 - **Live performance stats** (own thread, bottom bar):
   - while generating: the *current* tokens/s over a sliding ~1 s window
     (`live: …`) – it tracks the present speed, so it does not creep up when
@@ -98,7 +104,9 @@ llama-server -m model.gguf --jinja --tools all
 | `DEL`                | delete codepoint at cursor                    |
 | `PGUP` / `PGDN`      | scroll the chat back/forward                  |
 | `/help`              | show help                                     |
-| `/tools`             | show available server tools                   |
+| `/tools`             | list the MCP servers with their tool counts   |
+| `/tools <server>`    | list all tools of that MCP server             |
+| `/tools <server> <tool>` | call a tool directly; the client asks for the parameter values |
 | `/props`             | show server properties                        |
 | `/connect`           | (re)connect to the llama.cpp server           |
 | `/connect <url>`     | (re)connect to a different server, e.g. `/connect http://host:8080` (a bare `host:port` gets `http://` prepended) |
@@ -125,6 +133,7 @@ Individual suites (start the servers first, see below):
 | `test/tui_scrollback_cap_test.py` | scrollback buffer stays bounded and the app survives heavy trimming |
 | `test/tui_live_rate_test.py`  | live tokens/s tracks the present speed (reasoning → answer transition) |
 | `test/tui_tools_format_test.py` | `/tools` output: descriptions cut to 2 lines, ellipsised, no dangling dash |
+| `test/tui_tools_call_test.py` | `/tools` grouping (servers → tools) and direct tool calls with parameter prompts |
 | `test/stress_pty_test.py`     | measures the render rate while streaming (needs `stress_server.py`) |
 
 Helper servers (started by `run_all_tests.sh`):
@@ -137,6 +146,7 @@ python3 test/toolloop_server.py &   # always returns a tool call (:8095)
 python3 test/drop_server.py     &   # drops the connection mid-stream (:8094)
 python3 test/reason_server.py   &   # slow reasoning -> fast answer (:8093)
 python3 test/longdesc_server.py &   # long tool descriptions (:8092)
+python3 test/toolcall_server.py &   # MCP tools for direct-call testing (:8091)
 ```
 
 For interactive use:

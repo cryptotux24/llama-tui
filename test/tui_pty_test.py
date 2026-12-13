@@ -74,7 +74,7 @@ os.close(fd)
 checks = {
     "Title": "llama-tui" in text,
     "Connected": "Connected" in text,
-    "Tools shown": "Tool sources" in text and "server (2 tools)" in text,
+    "Tools shown": "MCP servers" in text and "built-in (2 tools)" in text,
     "Props shown": "mock-model-Q4_K_M.gguf" in text,
     # Stream-derived turn stats on the perf bar (usage + timings, no /metrics)
     "Turn stats shown": "last: 5 tok" in text and "50.0 t/s" in text and "prompt 24" in text,

@@ -140,7 +140,7 @@ static long env_long(const char* name, long def) {
 }
 
 struct Event {
-    std::string kind; // delta|reasoning|line|tool|toolres|done|error|info|status|perf|tick
+    std::string kind; // delta|reasoning|line|tool|toolres|tool_prompt|done|error|info|status|perf|tick
     std::string text;
     int fg = 37;      // "line" only
     bool bold = false;
@@ -414,6 +414,30 @@ static void add_line(const std::string& text, int fg = 37, bool bold = false) {
     }
 }
 
+// Interactive tool-call prompt (/tools <server> <tool>): the UI thread asks
+// for one value per tool parameter, then executes the tool via POST /tools.
+// Only touched by the UI thread (apply_event / submit / handle_keys); an aux
+// job hands the parameter schema over via a "tool_prompt" event.
+struct ToolPrompt {
+    bool active = false;
+    std::string server, tool;
+    std::vector<std::string> names, types, descs;
+    std::vector<bool> required;
+    mj::Value params = mj::mkObj(); // collected values, keyed by parameter name
+    size_t idx = 0;                 // parameter currently being asked for
+};
+static ToolPrompt g_tool_prompt;
+
+// Show the question line for the parameter the user is asked for next.
+static void push_tool_prompt_line() {
+    const ToolPrompt& tp = g_tool_prompt;
+    if (tp.idx >= tp.names.size()) return;
+    std::string line = "  " + tp.names[tp.idx] + " (" + tp.types[tp.idx] +
+        (tp.required[tp.idx] ? ", required" : ", optional") + ")";
+    if (!tp.descs[tp.idx].empty()) line += ": " + tp.descs[tp.idx];
+    add_line(line, 36);
+}
+
 // ---------------------------------------------------------------- Terminal
 
 struct TermiosGuard {
@@ -512,24 +536,8 @@ static void render() {
         model = g_model_short;
         ntools = g_tools.size();
     }
-    // Activity indicator: while the LLM is working the status bar shows an
-    // animated spinner, so it is clearly visible that something is happening
-    // - also while waiting for the first token (prompt processing).
-    std::string state;
-    if (g_connecting.load()) {
-        state = "connecting";
-    } else if (g_busy.load()) {
-        static const char* kSpinner[] = {
-            "\xE2\xA0\x8B", "\xE2\xA0\x99", "\xE2\xA0\xB9", "\xE2\xA0\xB8",
-            "\xE2\xA0\xBC", "\xE2\xA0\xB4", "\xE2\xA0\xA6", "\xE2\xA0\xA7"};
-        state = std::string(kSpinner[(size_t)((now_ms() / 120) % 8)]) + " working";
-    } else if (g_aux_busy.load()) {
-        state = "busy";
-    } else {
-        state = g_connected.load() ? "ready" : "OFFLINE";
-    }
     std::string top = " llama-tui · " + (model.empty() ? std::string("-") : model) +
-    " · " + std::to_string(ntools) + " tools · " + state;
+    " · " + std::to_string(ntools) + " tools";
     rows.push_back({top, 37, false, false, true});
 
     // chat area: exactly chat_h rows (top bar + chat + perf + input = h)
@@ -578,8 +586,27 @@ static void render() {
         rows.push_back(Row{"", 37, false, false, false});
     }
 
-    // performance bar
-    rows.push_back({g_perf, 37, false, true, false});
+    // Bottom stats line: activity indicator + performance stats.
+    // Activity indicator: while the LLM is working an animated spinner shows
+    // here, so it is clearly visible that something is happening - also while
+    // waiting for the first token (prompt processing): the perf thread pushes
+    // "tick" events every 200 ms while busy, so the spinner keeps animating.
+    std::string state;
+    if (g_connecting.load()) {
+        state = "connecting";
+    } else if (g_busy.load()) {
+        static const char* kSpinner[] = {
+            "\xE2\xA0\x8B", "\xE2\xA0\x99", "\xE2\xA0\xB9", "\xE2\xA0\xB8",
+            "\xE2\xA0\xBC", "\xE2\xA0\xB4", "\xE2\xA0\xA6", "\xE2\xA0\xA7"};
+        state = std::string(kSpinner[(size_t)((now_ms() / 120) % 8)]) + " working";
+    } else if (g_aux_busy.load()) {
+        state = "busy";
+    } else {
+        state = g_connected.load() ? "ready" : "OFFLINE";
+    }
+    std::string bottom = state;
+    if (g_perf != "Performance: -") bottom += " · " + g_perf;
+    rows.push_back({bottom, 37, false, true, false});
 
     // input line: "> " + a window of the input around the cursor
     const size_t avail = (size_t)(w - 3); // text cells; leaves room for the cursor at the end
@@ -814,29 +841,87 @@ static void push_tool_entry(const mj::Value& e, size_t w) {
     }
 }
 
-// The source a tool comes from: the MCP server name (the "mcp_server" field
-// llama-server adds for tools exposed via --mcp-servers-config), or - for
-// built-in tools - the tool's "type" (e.g. "server").
-static std::string tool_source(const mj::Value& e) {
-    if (const mj::Value* ms = e.find("mcp_server")) {
-        std::string s = ms->as_string();
-        if (!s.empty()) return s;
-    }
-    if (const mj::Value* ty = e.find("type")) {
-        std::string s = ty->as_string();
-        if (!s.empty()) return s;
-    }
-    return "unknown";
-}
-
 static std::string tool_count_label(size_t n) {
     return std::to_string(n) + (n == 1 ? " tool" : " tools");
 }
 
-// /tools            -> list the tool sources (MCP servers, built-in tools)
-//                      with their tool counts.
-// /tools <source>   -> list the tools of that source.
-static void job_tools(const std::string& arg) {
+// Execute a tool directly (from /tools <server> <tool>) on the aux thread:
+// POST /tools and show the result like a tool-call result.
+static void exec_manual_tool(const std::string& server, const std::string& tool,
+                             const mj::Value& params) {
+    push_line("Tool call: " + server + "." + tool + " " + mj::dump(params), 33, true);
+    mj::Value body = mj::mkObj();
+    body["tool"] = mj::mkStr(tool);
+    body["params"] = params;
+    HttpResult r = http_request(get_url() + "/tools", "POST", mj::dump(body),
+                                auth_headers(), g_tool_timeout, is_aborted);
+    std::string result;
+    if (r.ok()) {
+        bool have_plain = false;
+        try {
+            mj::Value rv = mj::parse(r.body);
+            const mj::Value* pt = rv.find("plain_text_response");
+            if (pt && pt->is_string()) {
+                result = pt->str;
+                have_plain = true;
+            }
+        } catch (...) {}
+        if (!have_plain) result = r.body;
+    } else {
+        result = "Tool call failed: HTTP " + std::to_string(r.status) +
+                 (r.error.empty() ? "" : " " + r.error) +
+                 (r.body.empty() ? "" : " - " + r.body);
+    }
+    if (result.size() > 4000) {
+        result = utf8_truncate(result, 4000) + " ... (truncated)";
+    }
+    push_line("  <- " + result, 35);
+}
+
+// ENTER while a tool call is being collected: take the typed value for the
+// current parameter, then ask the next one - or execute when all are done.
+static void tool_prompt_enter(const std::string& value) {
+    ToolPrompt& tp = g_tool_prompt;
+    const size_t i = tp.idx;
+    if (value.empty()) {
+        if (tp.required[i]) {
+            add_line("  " + tp.names[i] + " is required - enter a value (CTRL+C cancels).", 31);
+            return; // stay on this parameter
+        }
+        add_line("  " + tp.names[i] + " = (skipped)", 90);
+    } else {
+        // Values are parsed as JSON when possible (numbers, booleans, arrays,
+        // objects); anything else is taken as a string.
+        mj::Value v;
+        bool parsed = false;
+        try { v = mj::parse(value); parsed = true; } catch (...) {}
+        if (!parsed) v = mj::mkStr(value);
+        tp.params[tp.names[i]] = v;
+        add_line("  " + tp.names[i] + " = " + mj::dump(v), 36);
+    }
+    g_input.clear();
+    g_input_pos = 0;
+    tp.idx++;
+    if (tp.idx < tp.names.size()) {
+        push_tool_prompt_line();
+        return;
+    }
+    // All values collected: execute the tool on the aux thread.
+    tp.active = false;
+    std::string server = tp.server, tool = tp.tool;
+    mj::Value params = tp.params;
+    if (!start_aux([server, tool, params] { exec_manual_tool(server, tool, params); })) {
+        add_line("Another command is still running - please wait.", 33);
+    }
+}
+
+// /tools                 -> list the MCP servers with their tool counts.
+// /tools <server>        -> list all tools of that MCP server.
+// /tools <server> <tool> -> call the tool directly: the parameter schema is
+//                           handed to the UI thread, which asks for one value
+//                           per parameter, then executes via POST /tools.
+// Tools without an "mcp_server" field are collected under "built-in".
+static void job_tools(const std::string& server, const std::string& tool) {
     HttpResult r = http_request(get_url() + "/tools", "GET", "", auth_headers(), g_http_timeout, is_aborted);
     if (!r.ok()) {
         push_line("/tools failed: " + (r.error.empty() ? std::to_string(r.status) : r.error), 31);
@@ -848,35 +933,118 @@ static void job_tools(const std::string& arg) {
             push_line("No tools from server (start llama-server with --tools).", 33);
             return;
         }
-        int tw, th;
-        get_size(tw, th);
-        // Same minimum as render(), so the pre-wrapped lines are not re-wrapped.
-        const size_t w = (size_t)std::max(tw, 10);
 
-        // Group the tools by source (MCP server name, or type for built-ins).
-        std::map<std::string, std::vector<const mj::Value*>> groups;
-        for (const auto& e : v.arr) groups[tool_source(e)].push_back(&e);
+        // Grouping level 1: the MCP servers (by their "mcp_server" field).
+        // Tools without that field are collected under "built-in".
+        std::map<std::string, std::vector<const mj::Value*>> servers;
+        std::vector<const mj::Value*> builtin;
+        for (const auto& e : v.arr) {
+            std::string ms;
+            if (const mj::Value* m = e.find("mcp_server")) ms = m->as_string();
+            if (ms.empty()) builtin.push_back(&e);
+            else servers[ms].push_back(&e);
+        }
 
-        if (arg.empty()) {
-            push_line("Tool sources (" + std::to_string(groups.size()) + "):", 33, true);
-            for (const auto& g : groups) {
+        if (server.empty()) {
+            push_line("MCP servers (" + std::to_string(servers.size()) + "):", 33, true);
+            if (servers.empty()) push_line("  (none)", 90);
+            for (const auto& g : servers) {
                 push_line("  " + g.first + " (" + tool_count_label(g.second.size()) + ")" +
                           "  -  /tools " + g.first, 36);
+            }
+            if (!builtin.empty()) {
+                push_line("built-in (" + tool_count_label(builtin.size()) + ")" +
+                          "  -  /tools built-in", 36);
             }
             return;
         }
 
-        auto it = groups.find(arg);
-        if (it == groups.end()) {
-            push_line("Unknown tool source: " + arg, 31);
-            push_line("Available sources:", 33, true);
-            for (const auto& g : groups) {
+        // Grouping level 2: all tools of one MCP server.
+        const std::vector<const mj::Value*>* group = nullptr;
+        if (server == "built-in") {
+            group = &builtin;
+        } else {
+            auto it = servers.find(server);
+            if (it != servers.end()) group = &it->second;
+        }
+        if (!group) {
+            push_line("Unknown MCP server: " + server, 31);
+            push_line("Available servers:", 33, true);
+            for (const auto& g : servers) {
                 push_line("  " + g.first + " (" + tool_count_label(g.second.size()) + ")", 36);
             }
             return;
         }
-        push_line(arg + " (" + tool_count_label(it->second.size()) + "):", 33, true);
-        for (const mj::Value* e : it->second) push_tool_entry(*e, w);
+
+        if (tool.empty()) {
+            push_line(server + " (" + tool_count_label(group->size()) + "):", 33, true);
+            int tw, th;
+            get_size(tw, th);
+            // Same minimum as render(), so the pre-wrapped lines are not re-wrapped.
+            const size_t w = (size_t)std::max(tw, 10);
+            for (const mj::Value* e : *group) push_tool_entry(*e, w);
+            return;
+        }
+
+        // Level 3: call the tool directly. Find it in the server's tools.
+        const mj::Value* entry = nullptr;
+        for (const mj::Value* e : *group) {
+            std::string name = e->find("tool") ? e->find("tool")->as_string() : std::string();
+            if (name == tool) { entry = e; break; }
+        }
+        if (!entry) {
+            push_line("Unknown tool: " + server + "." + tool, 31);
+            push_line("Tools of " + server + ":", 33, true);
+            for (const mj::Value* e : *group) {
+                push_line("  " + (e->find("tool") ? e->find("tool")->as_string() : std::string("?")), 36);
+            }
+            return;
+        }
+        std::string tname = entry->find("tool") ? entry->find("tool")->as_string() : tool;
+
+        // Parameter schema from the OpenAI definition (function.parameters).
+        const mj::Value* params = nullptr;
+        if (const mj::Value* def = entry->find("definition")) {
+            if (const mj::Value* fn = def->find("function")) params = fn->find("parameters");
+        }
+        mj::Value pay = mj::mkObj();
+        pay["server"] = mj::mkStr(server);
+        pay["tool"] = mj::mkStr(tname);
+        mj::Value parr = mj::mkArr();
+        if (params) {
+            std::vector<std::string> req;
+            if (const mj::Value* rq = params->find("required")) {
+                if (rq->is_array()) {
+                    for (const auto& x : rq->arr) req.push_back(x.as_string());
+                }
+            }
+            if (const mj::Value* props = params->find("properties")) {
+                if (props->is_object()) {
+                    for (const auto& kv : props->obj) {
+                        mj::Value p = mj::mkObj();
+                        p["name"] = mj::mkStr(kv.first);
+                        std::string ty = "string";
+                        if (const mj::Value* t = kv.second.find("type")) ty = t->as_string(ty);
+                        p["type"] = mj::mkStr(ty);
+                        std::string desc;
+                        if (const mj::Value* d = kv.second.find("description")) desc = d->as_string();
+                        p["desc"] = mj::mkStr(desc);
+                        p["required"] = mj::mkBool(
+                            std::find(req.begin(), req.end(), kv.first) != req.end());
+                        parr.push(p);
+                    }
+                }
+            }
+        }
+        pay["params"] = parr;
+
+        if (parr.arr.empty()) {
+            // No parameters: execute right away.
+            exec_manual_tool(server, tname, mj::mkObj());
+            return;
+        }
+        // Hand the schema to the UI thread, which asks for the values.
+        push_event({"tool_prompt", mj::dump(pay)});
     } catch (...) {
         push_line("/tools: invalid JSON", 31);
     }
@@ -1392,7 +1560,7 @@ struct HelpEntry {
 
 static const HelpEntry kHelpCommands[] = {
     {"/help",     "show help"},
-    {"/tools",    "list tool sources; /tools <source> lists a source's tools"},
+    {"/tools",    "list MCP servers; /tools <server> <tool> calls a tool"},
     {"/props",    "show props"},
     {"/connect",  "reconnect, optionally to a new URL: /connect http://host:port"},
     {"/set",      "override a setting at runtime: /set MAX_TOOL_ROUNDS=123"},
@@ -1554,10 +1722,26 @@ static void run_command(const std::string& cmd) {
         return;
     }
     if (cmd == "/tools" || cmd.compare(0, 7, "/tools ") == 0) {
-        // /tools           -> list the tool sources (MCP servers) with counts
-        // /tools <source>  -> list the tools of that source
+        // /tools                 -> list the MCP servers with tool counts
+        // /tools <server>        -> list the tools of that MCP server
+        // /tools <server> <tool> -> call the tool directly (the client then
+        //                           asks for the parameter values). The last
+        //                           token is the tool name, everything before
+        //                           it the server name (which may contain
+        //                           spaces).
         std::string arg = (cmd.size() > 7) ? trim_ws(cmd.substr(7)) : std::string();
-        run_aux_command([arg] { job_tools(arg); });
+        std::string server = arg, tool;
+        size_t sp = arg.find_last_of(' ');
+        if (sp != std::string::npos) {
+            server = trim_ws(arg.substr(0, sp));
+            tool = trim_ws(arg.substr(sp + 1));
+        }
+        if (g_tool_prompt.active) {
+            add_line("Already collecting values for " + g_tool_prompt.server + "." +
+                     g_tool_prompt.tool + " (CTRL+C cancels).", 33);
+            return;
+        }
+        run_aux_command([server, tool] { job_tools(server, tool); });
         return;
     }
     if (cmd == "/props") { run_aux_command(job_props); return; }
@@ -1624,6 +1808,12 @@ static void hist_next() {
 
 static void submit() {
     std::string text = trim_ws(g_input);
+    // While a tool call is being collected, ENTER feeds the current parameter
+    // (an empty value skips optional parameters; required ones must be filled).
+    if (g_tool_prompt.active) {
+        tool_prompt_enter(text);
+        return;
+    }
     if (text.empty()) {
         g_input.clear();
         g_input_pos = 0;
@@ -1827,7 +2017,10 @@ static void handle_keys(const std::string& incoming) {
             continue;
         }
         if (c == 3) { // Ctrl+C: abort the current processing (CTRL+D exits)
-            if (g_busy.load()) {
+            if (g_tool_prompt.active) {
+                g_tool_prompt = ToolPrompt();
+                add_line("Tool call cancelled.", 33);
+            } else if (g_busy.load()) {
                 // The chat worker notices g_abort, stops the turn and resets it.
                 g_abort = true;
             } else {
@@ -1902,6 +2095,34 @@ static void apply_event(const Event& e) {
     }
     if (e.kind == "tool") {
         add_line("Tool call: " + e.text, 33, true);
+        return;
+    }
+    if (e.kind == "tool_prompt") {
+        // An aux job found the tool and hands its parameter schema over; the
+        // UI thread now asks for one value per parameter (see ToolPrompt).
+        try {
+            mj::Value v = mj::parse(e.text);
+            ToolPrompt tp;
+            tp.active = true;
+            if (const mj::Value* s = v.find("server")) tp.server = s->as_string();
+            if (const mj::Value* t = v.find("tool")) tp.tool = t->as_string();
+            if (const mj::Value* ps = v.find("params")) {
+                if (ps->is_array()) {
+                    for (const auto& p : ps->arr) {
+                        tp.names.push_back(p.find("name") ? p.find("name")->as_string() : std::string("?"));
+                        tp.types.push_back(p.find("type") ? p.find("type")->as_string() : std::string("string"));
+                        tp.descs.push_back(p.find("desc") ? p.find("desc")->as_string() : std::string());
+                        tp.required.push_back(p.find("required") && p.find("required")->as_bool());
+                    }
+                }
+            }
+            g_tool_prompt = tp;
+            add_line("Call tool " + g_tool_prompt.server + "." + g_tool_prompt.tool +
+                     " - enter a value for each parameter (CTRL+C cancels):", 33, true);
+            push_tool_prompt_line();
+        } catch (...) {
+            add_line("/tools: invalid tool_prompt payload", 31);
+        }
         return;
     }
     if (e.kind == "toolres") {

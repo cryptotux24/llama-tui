@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Regression test for the /tools drill-down and its formatting.
 
-/tools            lists the tool sources (MCP servers + built-in tools) with
-                  their tool counts.
-/tools <source>   lists the tools of that source.
+/tools            lists the MCP servers with their tool counts (built-in
+                  tools, if any, under "built-in").
+/tools <server>   lists the tools of that MCP server.
 
 Formatting of the tool entries: long descriptions must be cut to at most 2
 lines and ellipsised, short ones shown in full, and tools without a
@@ -47,7 +47,7 @@ os.write(fd, b"/tools\n")             # -> list the sources
 pump(1.2)
 os.write(fd, b"/tools lightpanda\n")  # -> the MCP server's tools
 pump(1.2)
-os.write(fd, b"/tools server\n")      # -> the built-in tools
+os.write(fd, b"/tools built-in\n")    # -> the built-in tools
 pump(1.2)
 os.write(fd, b"/quit\n")  # Ctrl+C only aborts now; /quit exits
 pump(0.5)
@@ -67,9 +67,9 @@ text = "".join(out)
 clean = "\n".join(screen_lines(text, 30, 100))
 
 checks = {
-    "source list header": "Tool sources (2):" in clean,
+    "server list header": "MCP servers (1):" in clean,
     "mcp server listed with count": "lightpanda (2 tools)" in clean,
-    "built-in tools listed with count": "server (2 tools)" in clean,
+    "built-in tools listed with count": "built-in (2 tools)" in clean,
     "mcp tools listed after drill-down": "lightpanda_goto [mcp]" in clean,
     "short description shown in full": "Return the current server time." in clean,
     "long description ellipsised": "\u2026" in clean,
