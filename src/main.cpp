@@ -31,6 +31,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <fcntl.h>
 #include <functional>
 #include <mutex>
 #include <poll.h>
@@ -45,15 +46,29 @@
 
 // ---------------------------------------------------------------- globals
 
-static std::string g_url = "http://127.0.0.1:8080"; // set once in main() before any thread starts
+// Server URL. Read by the UI, the chat worker, aux jobs and the perf thread;
+// /connect <url> may change it at runtime, so every access goes through the
+// accessors below.
+static std::mutex g_url_mtx;
+static std::string g_url = "http://127.0.0.1:8080";
+static std::string get_url() {
+    std::lock_guard<std::mutex> l(g_url_mtx);
+    return g_url;
+}
+static void set_url(const std::string& u) {
+    std::lock_guard<std::mutex> l(g_url_mtx);
+    g_url = u;
+}
 
 // Server info: written by the connect job, read by the UI and the chat worker.
 static std::mutex g_state_mtx;
 static std::string g_model;                // full model ID for API requests
 static std::string g_model_short;          // short name for display
 static std::vector<mj::Value> g_tools;     // OpenAI tool definitions
+static std::atomic<int> g_n_ctx{0};        // context window from /props (0 = unknown)
 static std::atomic<bool> g_connected{false};
 static std::atomic<bool> g_connecting{false};
+static std::atomic<bool> g_metrics_ok{true}; // /metrics available? (perf thread)
 
 // Chat history (OpenAI format). Only completed turns live here.
 static std::mutex g_msg_mtx;
@@ -66,11 +81,59 @@ static volatile sig_atomic_t g_running = 1; // set by the signal handler
 static volatile sig_atomic_t g_resized = 0;
 static std::thread g_worker;
 static std::thread g_aux;
+static std::thread g_perf_thread;           // live performance stats thread
 
-static const int kMaxToolRounds = 8;
+// Live generation stats (written by the chat worker, read by the perf thread).
+static std::atomic<bool> g_generating{false};      // tokens are streaming right now
+static std::atomic<unsigned long long> g_live_chunks{0}; // delta chunks this turn
+static std::atomic<long long> g_live_start_ms{0};  // when the first chunk arrived
+
+static long long now_ms() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+// Wake-up pipe: push_event() writes a byte so the UI loop's poll() returns
+// immediately instead of waiting out its timeout. Keeps streaming latency low
+// and lets the UI render at (almost) the speed tokens arrive.
+static int g_wake_pipe[2] = {-1, -1};
+static void wake_ui() {
+    int fd = g_wake_pipe[1];
+    if (fd >= 0) {
+        char b = 1;
+        ssize_t r = write(fd, &b, 1);
+        (void)r;
+    }
+}
+static void drain_wake_pipe() {
+    if (g_wake_pipe[0] < 0) return;
+    char buf[256];
+    while (read(g_wake_pipe[0], buf, sizeof(buf)) > 0) {}
+}
+
+// Configurable limits/timeouts (overridable via environment variables, read
+// once in main() before any thread starts). Defaults in parentheses.
+static long g_http_timeout = 10;      // info fetches: /props, /v1/models, /tools, /metrics (10 s)
+static long g_tool_timeout = 120;     // tool execution via POST /tools (120 s)
+static int g_max_tool_rounds = 50;    // tool-call rounds per chat turn (50)
+static size_t g_scrollback = 50000;   // max chat lines kept in the scrollback (50000; 0 = unlimited)
+
+// Minimum time between two full redraws (frame pacing). Without it the UI
+// would render once per token (250+ fps), flooding slow terminals.
+static const int kMinFrameMs = 8;
+
+// Read a positive integer from an environment variable; fall back to def.
+static long env_long(const char* name, long def) {
+    const char* v = std::getenv(name);
+    if (!v || !*v) return def;
+    char* end = nullptr;
+    long n = std::strtol(v, &end, 10);
+    if (end == v || *end != '\0' || n < 1) return def;
+    return n;
+}
 
 struct Event {
-    std::string kind; // delta|reasoning|line|tool|toolres|timing|done|error|info|status
+    std::string kind; // delta|reasoning|line|tool|toolres|timing|done|error|info|status|perf|tick
     std::string text;
     mj::Value timing;
     int fg = 37;      // "line" only
@@ -80,8 +143,11 @@ static std::mutex g_q_mtx;
 static std::deque<Event> g_q;
 
 static void push_event(Event e) {
-    std::lock_guard<std::mutex> l(g_q_mtx);
-    g_q.push_back(std::move(e));
+    {
+        std::lock_guard<std::mutex> l(g_q_mtx);
+        g_q.push_back(std::move(e));
+    }
+    wake_ui();
 }
 static bool pop_event(Event& e) {
     std::lock_guard<std::mutex> l(g_q_mtx);
@@ -315,11 +381,31 @@ static std::string g_perf = "Performance: -";
 static size_t g_scroll = 0;      // rows scrolled up from the bottom of the chat
 static size_t g_last_total = 0;  // total wrapped rows at the last render
 static bool g_clear_screen = false;
+static long long g_last_render_ms = 0; // for frame pacing
 
 static void add_line(const std::string& text, int fg = 37, bool bold = false) {
     g_lines.push_back({text, fg, bold});
     g_cur_line = std::string::npos;
     g_cur_reason_line = std::string::npos;
+    // Scrollback buffer: keep at most g_scrollback lines so long sessions
+    // (hours of agentic work) do not grow the buffer without bound.
+    if (g_scrollback > 0 && g_lines.size() > g_scrollback) {
+        size_t drop = g_lines.size() - g_scrollback;
+        g_lines.erase(g_lines.begin(), g_lines.begin() + (long)drop);
+        if (g_cur_line != std::string::npos) {
+            g_cur_line = (g_cur_line >= drop) ? g_cur_line - drop : std::string::npos;
+        }
+        if (g_cur_reason_line != std::string::npos) {
+            g_cur_reason_line = (g_cur_reason_line >= drop)
+                ? g_cur_reason_line - drop : std::string::npos;
+        }
+        // The view is anchored relative to the bottom; dropping lines from the
+        // top shifts it, so compensate to keep what is on screen stable.
+        if (g_scroll >= drop) g_scroll -= drop;
+        else g_scroll = 0;
+        if (g_last_total >= drop) g_last_total -= drop;
+        else g_last_total = 0;
+    }
 }
 
 // ---------------------------------------------------------------- Terminal
@@ -415,9 +501,22 @@ static void render() {
         model = g_model_short;
         ntools = g_tools.size();
     }
-    std::string state = g_connecting.load() ? "connecting"
-    : (g_busy.load() || g_aux_busy.load()) ? "busy"
-    : (g_connected.load() ? "ready" : "OFFLINE");
+    // Activity indicator: while the LLM is working the status bar shows an
+    // animated spinner, so it is clearly visible that something is happening
+    // - also while waiting for the first token (prompt processing).
+    std::string state;
+    if (g_connecting.load()) {
+        state = "connecting";
+    } else if (g_busy.load()) {
+        static const char* kSpinner[] = {
+            "\xE2\xA0\x8B", "\xE2\xA0\x99", "\xE2\xA0\xB9", "\xE2\xA0\xB8",
+            "\xE2\xA0\xBC", "\xE2\xA0\xB4", "\xE2\xA0\xA6", "\xE2\xA0\xA7"};
+        state = std::string(kSpinner[(size_t)((now_ms() / 120) % 8)]) + " working";
+    } else if (g_aux_busy.load()) {
+        state = "busy";
+    } else {
+        state = g_connected.load() ? "ready" : "OFFLINE";
+    }
     std::string top = " llama-tui · " + (model.empty() ? std::string("-") : model) +
     " · " + std::to_string(ntools) + " tools · " + state;
     rows.push_back({top, 37, false, false, true});
@@ -504,7 +603,8 @@ struct ServerInfo {
 
 // Talks to the server only; touches no global state (runs on the aux thread).
 static bool fetch_server_info(ServerInfo& si, std::string& err) {
-    HttpResult r = http_request(g_url + "/props", "GET", "", auth_headers(), 10, is_aborted);
+    const std::string url = get_url();
+    HttpResult r = http_request(url + "/props", "GET", "", auth_headers(), g_http_timeout, is_aborted);
     if (!r.ok()) {
         err = r.error.empty() ? ("HTTP " + std::to_string(r.status)) : r.error;
         return false;
@@ -524,7 +624,7 @@ static bool fetch_server_info(ServerInfo& si, std::string& err) {
     }
 
     // model ID via /v1/models
-    HttpResult m = http_request(g_url + "/v1/models", "GET", "", auth_headers(), 10, is_aborted);
+    HttpResult m = http_request(url + "/v1/models", "GET", "", auth_headers(), g_http_timeout, is_aborted);
     if (m.ok()) {
         try {
             mj::Value mv = mj::parse(m.body);
@@ -558,7 +658,7 @@ static bool fetch_server_info(ServerInfo& si, std::string& err) {
     }
 
     // fetch tools from the server (GET /tools) and adopt them as OpenAI definitions
-    HttpResult t = http_request(g_url + "/tools", "GET", "", auth_headers(), 10, is_aborted);
+    HttpResult t = http_request(url + "/tools", "GET", "", auth_headers(), g_http_timeout, is_aborted);
     if (t.ok()) {
         try {
             mj::Value tv = mj::parse(t.body);
@@ -583,17 +683,20 @@ static void connect_job(bool startup) {
             g_model = si.model;
             g_model_short = si.model_short;
             g_tools = si.tools;
+            g_n_ctx = si.n_ctx;
+            g_metrics_ok = true; // perf thread may try /metrics again
         } else {
             g_model.clear();
             g_model_short.clear();
             g_tools.clear();
+            g_n_ctx = 0;
         }
         g_connected = ok;
     }
     g_connecting = false;
     if (ok) {
         // model and tool count are already in the top bar -> only add the rest here
-        push_line("Connected: " + g_url +
+        push_line("Connected: " + get_url() +
         (!si.build_info.empty() ? (" · build " + si.build_info) : "") +
         " · " + std::to_string(si.total_slots) + " slots" +
         " · n_ctx " + std::to_string(si.n_ctx), 32);
@@ -636,7 +739,7 @@ static void start_connect(bool startup) {
 }
 
 static void job_tools() {
-    HttpResult r = http_request(g_url + "/tools", "GET", "", auth_headers(), 10, is_aborted);
+    HttpResult r = http_request(get_url() + "/tools", "GET", "", auth_headers(), g_http_timeout, is_aborted);
     if (!r.ok()) {
         push_line("/tools failed: " + (r.error.empty() ? std::to_string(r.status) : r.error), 31);
         return;
@@ -667,7 +770,7 @@ static void job_tools() {
 }
 
 static void job_props() {
-    HttpResult r = http_request(g_url + "/props", "GET", "", auth_headers(), 10, is_aborted);
+    HttpResult r = http_request(get_url() + "/props", "GET", "", auth_headers(), g_http_timeout, is_aborted);
     if (!r.ok()) {
         push_line("/props failed: " + (r.error.empty() ? std::to_string(r.status) : r.error), 31);
         return;
@@ -691,7 +794,7 @@ static void job_props() {
 }
 
 static void job_metrics() {
-    HttpResult r = http_request(g_url + "/metrics", "GET", "", auth_headers(), 10, is_aborted);
+    HttpResult r = http_request(get_url() + "/metrics", "GET", "", auth_headers(), g_http_timeout, is_aborted);
     if (!r.ok()) {
         push_line("/metrics not available (start server with --metrics?). HTTP " +
         std::to_string(r.status), 33);
@@ -739,6 +842,118 @@ static void job_metrics() {
     }
 }
 
+// ---------------------------------------------------------------- perf thread
+
+static std::atomic<bool> g_perf_busy{false};
+
+// Runs in its own thread so the performance bar always shows live stats:
+// - while generating: the *current* tokens/s, measured over a sliding ~1 s
+//   window of the streamed chunks (no HTTP traffic, updated every 200 ms).
+//   A window - not the average since the first token - so the number tracks
+//   the present speed instead of creeping up whenever the server's rate
+//   changes (warm-up, a reasoning -> content transition, tool-call gaps).
+// - while idle: engine-wide throughput from /metrics (every 2 s), if the
+//   server runs with --metrics.
+// It also pushes a "tick" event while busy, so the activity spinner keeps
+// animating even when no tokens arrive (e.g. during prompt processing).
+static void perf_loop() {
+    int iter = 0;
+    // Sliding window of (time_ms, chunks) samples for the live rate.
+    std::deque<std::pair<long long, unsigned long long>> window;
+    unsigned long long last_chunks = 0;
+    while (g_running && !g_abort.load()) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        if (!g_running || g_abort.load()) break;
+        iter++;
+
+        // Reset the window when not generating, so a new turn starts fresh.
+        if (!g_generating.load()) {
+            window.clear();
+            last_chunks = 0;
+        }
+
+        if (g_busy.load() || g_generating.load()) {
+            push_event({"tick", "", mj::Value()}); // animate the spinner
+            if (g_generating.load()) {
+                unsigned long long chunks = g_live_chunks.load();
+                long long now = now_ms();
+                if (chunks < last_chunks) {
+                    window.clear(); // the counter was reset (a new turn)
+                }
+                last_chunks = chunks;
+                window.push_back({now, chunks});
+                while (window.size() > 2 && now - window.front().first > 1000) {
+                    window.pop_front();
+                }
+                if (window.size() >= 2) {
+                    long long dt = now - window.front().first;
+                    unsigned long long dc = chunks - window.front().second;
+                    if (dt >= 200 && dc > 0) {
+                        double rate = (double)dc * 1000.0 / (double)dt;
+                        char buf[96];
+                        snprintf(buf, sizeof(buf), "live: %.1f t/s (%llu tok)", rate, chunks);
+                        push_event({"perf", buf, mj::Value()});
+                    }
+                }
+            }
+        } else if (g_connected.load() && g_metrics_ok.load() && iter % 10 == 0) {
+            // engine-wide stats from /metrics every 2 s while idle
+            HttpResult r = http_request(get_url() + "/metrics", "GET", "",
+                                        auth_headers(), g_http_timeout, is_aborted);
+            if (!r.ok()) {
+                g_metrics_ok = false; // no --metrics on the server; don't spam it
+                continue;
+            }
+            double prompt_tps = -1, decode_tps = -1, active = -1;
+            size_t pos = 0;
+            while (pos < r.body.size()) {
+                size_t e = r.body.find('\n', pos);
+                if (e == std::string::npos) e = r.body.size();
+                std::string line = r.body.substr(pos, e - pos);
+                pos = e + 1;
+                if (!line.empty() && line.back() == '\r') line.pop_back();
+                if (line.empty() || line[0] == '#') continue;
+                size_t sp = line.find_last_of(' ');
+                if (sp == std::string::npos) continue;
+                std::string name = line.substr(0, sp);
+                size_t brace = name.find('{');
+                if (brace != std::string::npos) name = name.substr(0, brace);
+                double val = strtod(line.c_str() + sp + 1, nullptr);
+                if (name == "llamacpp:prompt_tokens_seconds") prompt_tps = val;
+                else if (name == "llamacpp:predicted_tokens_seconds") decode_tps = val;
+                else if (name == "llamacpp:requests_processing") active = val;
+            }
+            std::string s = "engine:";
+            char buf[64];
+            if (prompt_tps >= 0) {
+                snprintf(buf, sizeof(buf), " prompt %.1f t/s", prompt_tps);
+                s += buf;
+            }
+            if (decode_tps >= 0) {
+                snprintf(buf, sizeof(buf), " · decode %.1f t/s", decode_tps);
+                s += buf;
+            }
+            if (active >= 0) {
+                snprintf(buf, sizeof(buf), " · %.0f active", active);
+                s += buf;
+            }
+            if (s.size() > 7) push_event({"perf", s, mj::Value()});
+        }
+    }
+}
+
+static void start_perf_thread() {
+    g_perf_busy = true;
+    try {
+        g_perf_thread = std::thread([] {
+            try { perf_loop(); } catch (...) {}
+            g_perf_busy = false;
+        });
+    } catch (...) {
+        g_perf_busy = false;
+    }
+}
+
 // ---------------------------------------------------------------- chat worker
 
 struct ToolCall {
@@ -754,6 +969,64 @@ static mj::Value make_assistant(const std::string& text) {
     return am;
 }
 
+// Long agentic sessions accumulate history until the context window is
+// exceeded. When the last request used more than ~80% of n_ctx, old messages
+// are dropped (a leading system message and the most recent ones are kept,
+// within a budget of ~60% of the context). The cut point is always a user or
+// plain assistant message, so tool_calls/tool-result pairs are never split
+// and the history stays well-formed.
+static void trim_history_if_needed(int prompt_n) {
+    const int n_ctx = g_n_ctx.load();
+    if (n_ctx <= 0 || prompt_n * 5 <= n_ctx * 4) return; // below 80% of the window
+    std::lock_guard<std::mutex> l(g_msg_mtx);
+    if (g_messages.size() < 4) return; // nothing sensible to trim
+    // budget in chars (~4 chars per token)
+    const size_t budget = (size_t)n_ctx * 6 / 10 * 4;
+    size_t start = 0;
+    if (const mj::Value* r = g_messages[0].find("role")) {
+        if (r->is_string() && r->str == "system") start = 1;
+    }
+    // walk back from the end, keeping messages while they fit the budget
+    size_t chars = 0;
+    size_t keep_from = g_messages.size();
+    for (size_t i = g_messages.size(); i-- > start;) {
+        const mj::Value& m = g_messages[i];
+        size_t len = 0;
+        if (const mj::Value* c = m.find("content")) {
+            if (c->is_string()) len += c->str.size();
+        }
+        if (const mj::Value* rc = m.find("reasoning_content")) {
+            if (rc->is_string()) len += rc->str.size();
+        }
+        if (const mj::Value* tc = m.find("tool_calls")) {
+            if (tc->is_array()) len += mj::dump(*tc).size();
+        }
+        if (chars + len > budget && i < g_messages.size() - 1) {
+            keep_from = i + 1;
+            break;
+        }
+        chars += len;
+        keep_from = i;
+    }
+    // never start the kept history with a tool result or with an assistant
+    // message that has tool_calls (their results would be missing)
+    while (keep_from < g_messages.size()) {
+        const mj::Value& m = g_messages[keep_from];
+        const mj::Value* r = m.find("role");
+        std::string role = (r && r->is_string()) ? r->str : std::string();
+        if (role == "user" || (role == "assistant" && !m.find("tool_calls"))) break;
+        keep_from++;
+    }
+    if (keep_from <= start || keep_from >= g_messages.size()) return;
+    std::vector<mj::Value> kept;
+    if (start == 1) kept.push_back(g_messages[0]); // keep the system prompt
+    kept.insert(kept.end(), g_messages.begin() + (long)keep_from, g_messages.end());
+    size_t removed = g_messages.size() - kept.size();
+    g_messages = std::move(kept);
+    push_event({"info", "Context limit reached - dropped " + std::to_string(removed) +
+        " older messages (" + std::to_string(g_messages.size()) + " kept).", mj::Value()});
+}
+
 static void chat_worker_run() {
     std::vector<mj::Value> msgs;
     {
@@ -763,11 +1036,16 @@ static void chat_worker_run() {
     const size_t base = msgs.size();
     bool completed = false;
     std::string fail_reason;
+    int last_prompt_n = 0;
+
+    // live stats for the perf thread
+    g_generating = false;
+    g_live_chunks = 0;
 
     for (int round = 1; ; round++) {
         if (g_abort.load()) { fail_reason = "aborted"; break; }
-        if (round > kMaxToolRounds) {
-            push_event({"info", "Tool round limit (" + std::to_string(kMaxToolRounds) +
+        if (round > g_max_tool_rounds) {
+            push_event({"info", "Tool round limit (" + std::to_string(g_max_tool_rounds) +
                 ") reached - stopping.", mj::Value()});
             // keep the history well-formed: it has to end with an assistant message
             msgs.push_back(make_assistant("(Stopped: tool round limit reached.)"));
@@ -778,6 +1056,7 @@ static void chat_worker_run() {
         // snapshot of the server info for this round
         std::string model;
         std::vector<mj::Value> tools;
+        std::string url = get_url();
         {
             std::lock_guard<std::mutex> l(g_state_mtx);
             model = g_model;
@@ -803,7 +1082,16 @@ static void chat_worker_run() {
         std::string err;
         long status = 0;
 
-        bool ok = http_sse(g_url + "/v1/chat/completions", mj::dump(req), auth_headers(),
+        // counts every streamed chunk for the live tokens/s display
+        auto note_chunk = [&]() {
+            if (!g_generating.exchange(true)) {
+                g_live_chunks = 0;
+                g_live_start_ms = now_ms();
+            }
+            g_live_chunks.fetch_add(1);
+        };
+
+        bool ok = http_sse(url + "/v1/chat/completions", mj::dump(req), auth_headers(),
                            is_aborted,
                            [&](const std::string& payload) {
                                if (payload == "[DONE]") return;
@@ -825,12 +1113,14 @@ static void chat_worker_run() {
                                if (const mj::Value* dc = d->find("content")) {
                                    if (dc->is_string() && !dc->str.empty()) {
                                        content += dc->str;
+                                       note_chunk();
                                        push_event({"delta", dc->str, mj::Value()});
                                    }
                                }
                                if (const mj::Value* rc = d->find("reasoning_content")) {
                                    if (rc->is_string() && !rc->str.empty()) {
                                        reasoning += rc->str;
+                                       note_chunk();
                                        push_event({"reasoning", rc->str, mj::Value()});
                                    }
                                }
@@ -900,7 +1190,12 @@ static void chat_worker_run() {
         }
         msgs.push_back(am);
 
-        if (!timings.is_null()) push_event({"timing", "", timings});
+        if (!timings.is_null()) {
+            push_event({"timing", "", timings});
+            if (const mj::Value* pn = timings.find("prompt_n")) {
+                if (pn->is_number()) last_prompt_n = (int)pn->as_number();
+            }
+        }
 
         if (calls.empty()) {
             completed = true;
@@ -928,8 +1223,8 @@ static void chat_worker_run() {
                 mj::Value body = mj::mkObj();
                 body["tool"] = mj::mkStr(tc.name);
                 body["params"] = params;
-                HttpResult r = http_request(g_url + "/tools", "POST", mj::dump(body),
-                                            auth_headers(), 120, is_aborted);
+                HttpResult r = http_request(url + "/tools", "POST", mj::dump(body),
+                                            auth_headers(), g_tool_timeout, is_aborted);
                 if (r.ok()) {
                     bool have_plain = false;
                     try {
@@ -978,6 +1273,9 @@ static void chat_worker_run() {
             }
         }
     }
+
+    // keep long sessions within the context window
+    if (last_prompt_n > 0) trim_history_if_needed(last_prompt_n);
 }
 
 static void chat_worker() {
@@ -989,6 +1287,7 @@ static void chat_worker() {
         push_event({"error", "Internal error", mj::Value()});
     }
     push_event({"done", "", mj::Value()});
+    g_generating = false;
     g_busy = false;
 }
 
@@ -1004,7 +1303,7 @@ static const HelpEntry kHelpCommands[] = {
     {"/tools",    "show tools"},
     {"/props",    "show props"},
     {"/metrics",  "show metrics"},
-    {"/connect",  "reconnect to llama.cpp server"},
+    {"/connect",  "reconnect, optionally to a new URL: /connect http://host:port"},
     {"/clear",    "delete chat history"},
     {"/quit",     "exit the app"},
     {"//text",    "send a message that starts with a slash (\"/text\")"},
@@ -1068,7 +1367,35 @@ static void run_command(const std::string& cmd) {
     if (cmd == "/tools") { run_aux_command(job_tools); return; }
     if (cmd == "/props") { run_aux_command(job_props); return; }
     if (cmd == "/metrics") { run_aux_command(job_metrics); return; }
-    if (cmd == "/connect") { start_connect(false); return; }
+    if (cmd == "/connect" || cmd.compare(0, 9, "/connect ") == 0) {
+        // /connect            -> reconnect to the current URL
+        // /connect <url>      -> reconnect to a different server
+        if (g_busy.load()) {
+            add_line("Busy - please wait for the current response.", 33);
+            return;
+        }
+        std::string arg = (cmd.size() > 9) ? trim_ws(cmd.substr(9)) : std::string();
+        if (!arg.empty()) {
+            // be lenient: a bare "host:port" gets the http:// scheme
+            if (arg.compare(0, 7, "http://") != 0) arg = "http://" + arg;
+            while (arg.size() > 7 && arg.back() == '/') arg.pop_back();
+            // same basic rules as the HTTP client: no whitespace/control chars,
+            // non-empty host
+            bool bad = arg.size() <= 7;
+            for (size_t i = 7; i < arg.size() && !bad; i++) {
+                unsigned char c = (unsigned char)arg[i];
+                if (c <= 0x20 || c == 0x7F) bad = true;
+            }
+            if (bad) {
+                add_line("Invalid URL: " + arg + " (only http:// is supported)", 31);
+                return;
+            }
+            set_url(arg);
+            add_line("Connecting to " + arg + " ...", 90);
+        }
+        start_connect(false);
+        return;
+    }
     add_line("Unknown command: " + cmd + " (/help for help)", 31);
 }
 
@@ -1394,6 +1721,10 @@ static void apply_event(const Event& e) {
         add_line(e.text, 90);
         return;
     }
+    if (e.kind == "perf") {
+        g_perf = e.text; // live stats from the perf thread
+        return;
+    }
     if (e.kind == "timing") {
         const mj::Value& t = e.timing;
         auto f = [&](const char* key, int prec) {
@@ -1437,9 +1768,15 @@ static void print_usage() {
         "  -h, --help            this help\n"
         "\n"
         "Environment:\n"
-        "  LLAMA_TUI_URL=        llama.cpp server, default: http://127.0.0.1:8080\n"
-        "                        Option overrides this!\n"
-        "  LLAMA_TUI_API_KEY=    API-Key if needed\n"
+        "  LLAMA_TUI_URL=             llama.cpp server, default: http://127.0.0.1:8080\n"
+        "                             Option overrides this!\n"
+        "  LLAMA_TUI_API_KEY=         API-Key if needed\n"
+        "  LLAMA_TUI_HTTP_TIMEOUT=    info fetch timeout in s (default 10)\n"
+        "  LLAMA_TUI_TOOL_TIMEOUT=    tool execution timeout in s (default 120)\n"
+        "  LLAMA_TUI_MAX_TOOL_ROUNDS= tool rounds per chat turn (default 50)\n"
+        "  LLAMA_TUI_CONNECT_TIMEOUT= TCP connect timeout in s (default 30)\n"
+        "  LLAMA_TUI_SSE_TIMEOUT=     chat stream deadline in s (default 1800)\n"
+        "  LLAMA_TUI_SCROLLBACK=      max chat lines kept (default 50000, 0=unlimited)\n"
         "\n"
         "Inside App:\n"
         "\n");
@@ -1466,6 +1803,24 @@ static bool join_or_detach(std::thread& t, std::atomic<bool>& busy, int timeout_
 int main(int argc, char** argv) {
     // UTF-8 aware wcwidth() on glibc; musl does not need it but it is harmless
     std::setlocale(LC_CTYPE, "");
+
+    // Configurable limits/timeouts (defaults in parentheses):
+    //   LLAMA_TUI_HTTP_TIMEOUT=      info fetch timeout (10 s)
+    //   LLAMA_TUI_TOOL_TIMEOUT=      tool execution timeout (120 s)
+    //   LLAMA_TUI_MAX_TOOL_ROUNDS=   tool rounds per chat turn (50)
+    //   LLAMA_TUI_CONNECT_TIMEOUT=   TCP connect timeout (30 s)
+    //   LLAMA_TUI_SSE_TIMEOUT=       overall chat stream deadline (1800 s)
+    //   LLAMA_TUI_SCROLLBACK=        max chat lines kept (50000; 0 = unlimited)
+    g_http_timeout = env_long("LLAMA_TUI_HTTP_TIMEOUT", 10);
+    g_tool_timeout = env_long("LLAMA_TUI_TOOL_TIMEOUT", 120);
+    g_max_tool_rounds = (int)env_long("LLAMA_TUI_MAX_TOOL_ROUNDS", 50);
+    http_set_connect_timeout(env_long("LLAMA_TUI_CONNECT_TIMEOUT", 30));
+    http_set_sse_deadline(env_long("LLAMA_TUI_SSE_TIMEOUT", 1800));
+    if (const char* sb = std::getenv("LLAMA_TUI_SCROLLBACK")) {
+        char* end = nullptr;
+        long n = std::strtol(sb, &end, 10);
+        if (end != sb && *end == '\0' && n >= 0) g_scrollback = (size_t)n; // 0 = unlimited
+    }
 
     bool have_url_arg = false;
     for (int i = 1; i < argc; i++) {
@@ -1514,20 +1869,39 @@ int main(int argc, char** argv) {
         fflush(stdout);
     }
 
+    // Wake-up pipe: worker threads write a byte on every event so poll()
+    // returns immediately - streaming is not throttled by the poll timeout.
+    if (pipe(g_wake_pipe) == 0) {
+        for (int i = 0; i < 2; i++) {
+            int fl = fcntl(g_wake_pipe[i], F_GETFL, 0);
+            if (fl >= 0) fcntl(g_wake_pipe[i], F_SETFL, fl | O_NONBLOCK);
+        }
+    } else {
+        g_wake_pipe[0] = g_wake_pipe[1] = -1; // fall back to polling only
+    }
+
     // connect in the background so the UI is usable (and shows progress) right away
     add_line("Connecting to " + g_url + " ...", 90);
     start_connect(true);
+    start_perf_thread();
 
     render();
     while (g_running) {
-        struct pollfd pfd;
-        pfd.fd = STDIN_FILENO;
-        pfd.events = POLLIN;
-        pfd.revents = 0;
-        int pr = poll(&pfd, 1, 30);
+        struct pollfd pfds[2];
+        pfds[0].fd = STDIN_FILENO;
+        pfds[0].events = POLLIN;
+        pfds[0].revents = 0;
+        int nfds = 1;
+        if (g_wake_pipe[0] >= 0) {
+            pfds[1].fd = g_wake_pipe[0];
+            pfds[1].events = POLLIN;
+            pfds[1].revents = 0;
+            nfds = 2;
+        }
+        int pr = poll(pfds, (nfds_t)nfds, 30);
 
         bool dirty = false;
-        if (pr > 0 && (pfd.revents & POLLIN)) {
+        if (pr > 0 && (pfds[0].revents & POLLIN)) {
             char buf[4096];
             ssize_t n = read(STDIN_FILENO, buf, sizeof(buf));
             if (n > 0) {
@@ -1536,10 +1910,13 @@ int main(int argc, char** argv) {
             } else if (n == 0) {
                 g_running = 0;
             }
-        } else if (pr > 0 && (pfd.revents & (POLLHUP | POLLERR | POLLNVAL))) {
+        } else if (pr > 0 && (pfds[0].revents & (POLLHUP | POLLERR | POLLNVAL))) {
             g_running = 0; // terminal went away
         } else if (pr == 0 && !g_key_pending.empty()) {
             g_key_pending.clear(); // a lone ESC key press: nothing more is coming
+        }
+        if (pr > 0 && nfds == 2 && (pfds[1].revents & POLLIN)) {
+            drain_wake_pipe(); // just clear the wake-up bytes
         }
         if (g_resized) {
             g_resized = 0;
@@ -1551,7 +1928,17 @@ int main(int argc, char** argv) {
             apply_event(e);
             dirty = true;
         }
-        if (dirty) render();
+        if (dirty) {
+            // Frame pacing: render at most every kMinFrameMs. Tokens arrive
+            // faster than a terminal can redraw; pacing keeps the output
+            // smooth instead of flooding it with full redraws.
+            long long since = now_ms() - g_last_render_ms;
+            if (since < kMinFrameMs) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(kMinFrameMs - since));
+            }
+            render();
+            g_last_render_ms = now_ms();
+        }
     }
 
     // clean shutdown: all blocking network waits poll g_abort every ~200 ms
@@ -1559,6 +1946,12 @@ int main(int argc, char** argv) {
     bool stuck = false;
     if (!join_or_detach(g_worker, g_busy, 3000)) stuck = true;
     if (!join_or_detach(g_aux, g_aux_busy, 3000)) stuck = true;
+    if (!join_or_detach(g_perf_thread, g_perf_busy, 3000)) stuck = true;
+    if (g_wake_pipe[0] >= 0) {
+        close(g_wake_pipe[0]);
+        close(g_wake_pipe[1]);
+        g_wake_pipe[0] = g_wake_pipe[1] = -1;
+    }
     {
         const char* seq = "\x1b[0m\x1b[?25h\x1b[?2004l\x1b[?1049l";
         fwrite(seq, 1, std::strlen(seq), stdout);

@@ -14,6 +14,14 @@
 #include <chrono>
 #include <algorithm>
 
+// Configurable timeouts (set via http_set_* below, e.g. from environment
+// variables in main()). Defaults match the previous hardcoded values.
+static long g_connect_timeout_sec = 30;
+static long g_sse_deadline_sec = 1800;
+
+void http_set_connect_timeout(long sec) { if (sec > 0) g_connect_timeout_sec = sec; }
+void http_set_sse_deadline(long sec) { if (sec > 0) g_sse_deadline_sec = sec; }
+
 namespace {
 
     using Clock = std::chrono::steady_clock;
@@ -21,8 +29,6 @@ namespace {
     constexpr int    kSliceMs           = 200;                // poll slice: abort/deadline check interval
     constexpr size_t kMaxHeaderBytes    = 1024 * 1024;
     constexpr size_t kMaxBodyBytes      = 256u * 1024 * 1024;
-    constexpr long   kSseDeadlineSec    = 1800;               // overall limit for one SSE request
-    constexpr long   kConnectTimeoutSec = 30;
 
     // RAII socket closer
     struct Fd {
@@ -475,14 +481,14 @@ HttpResult http_request(const std::string& url, const std::string& method,
                                 err = "Invalid URL (only http:// is supported): " + url;
                                 return false;
                             }
-                            int fd = tcp_connect(u, kConnectTimeoutSec, aborted, err);
+                            int fd = tcp_connect(u, g_connect_timeout_sec, aborted, err);
                             if (fd < 0) return false;
                             Fd guard(fd);
 
                             // One overall deadline for headers + stream. Waiting for headers must be
                             // allowed to take long: the server may not answer until the prompt has
                             // been processed.
-                            const auto deadline = Clock::now() + std::chrono::seconds(kSseDeadlineSec);
+                            const auto deadline = Clock::now() + std::chrono::seconds(g_sse_deadline_sec);
 
                             std::string req = build_request("POST", u, body, extra_headers, "text/event-stream", true);
                             if (!send_all(fd, req, deadline, aborted, err)) return false;

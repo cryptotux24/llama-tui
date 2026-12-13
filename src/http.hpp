@@ -25,6 +25,12 @@ struct HttpResult {
 
 using HttpAbortFn = std::function<bool()>;
 
+// Optional overrides for the internal timeouts (call once at startup, before
+// any request). Values <= 0 are ignored. Defaults: connect 30 s, SSE stream
+// deadline 1800 s (30 min).
+void http_set_connect_timeout(long sec);
+void http_set_sse_deadline(long sec);
+
 // Synchronous request. timeout_sec applies to connect and to every wait for
 // data (idle timeout). If `aborted` returns true the request is cancelled
 // (error = "aborted").
