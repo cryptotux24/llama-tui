@@ -22,7 +22,7 @@ The project builds **two standalone static binaries** that share the same
   When the model wants to call a tool (`tool_calls`), the client executes it
   via `POST /tools` (`{"tool": ..., "params": {...}}`) and returns the result
   as a `role: "tool"` message. The conversation then continues automatically
-  (up to `LLAMA_TUI_MAX_TOOL_ROUNDS` rounds, default 50).
+  (up to `LLAMA_TUI_MAX_TOOL_ROUNDS` rounds, default 300).
 - **Activity indicator**: while the LLM is working, the bottom stats line
   shows an animated spinner ("⠋ working") next to the performance stats –
   also while waiting for the first token.
@@ -92,7 +92,7 @@ LLAMA_TUI_API_KEY=*** ./llama-tui      # if llama-server runs with an API key
 | `LLAMA_TUI_API_KEY`         | –       | bearer token                           |
 | `LLAMA_TUI_HTTP_TIMEOUT`    | `10`    | info fetch timeout in s (`/props`, `/v1/models`, `/tools`) |
 | `LLAMA_TUI_TOOL_TIMEOUT`    | `120`   | tool execution timeout in s (`POST /tools`) |
-| `LLAMA_TUI_MAX_TOOL_ROUNDS` | `50`    | tool-call rounds per chat turn         |
+| `LLAMA_TUI_MAX_TOOL_ROUNDS` | `300`   | tool-call rounds per chat turn         |
 | `LLAMA_TUI_CONNECT_TIMEOUT` | `30`    | TCP connect timeout in s               |
 | `LLAMA_TUI_SSE_TIMEOUT`     | `1800`  | overall deadline of one chat stream in s |
 | `LLAMA_TUI_SCROLLBACK`      | `50000` | max chat lines kept in the scrollback (`0` = unlimited) |
@@ -190,8 +190,10 @@ and gets out of the way. It never mutates server state; every output mode is
 pipe-friendly.
 
 Data sources: `GET /health`, `/props`, `/slots`, `/metrics` (requires the
-server's `--metrics`), `/lora-adapters`. Live token rates are computed from
-`/slots` samples, so they work without `--metrics`.
+server's `--metrics`), `/lora-adapters`. `/props` and `/lora-adapters` rarely
+change, so they are fetched once and cached; every poll only hits `/health`,
+`/slots` and `/metrics`. Live token rates are computed from `/slots` samples,
+so they work without `--metrics`.
 
 ```sh
 ./llama-stats                            # TUI, default http://127.0.0.1:8080
