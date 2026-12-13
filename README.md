@@ -123,6 +123,7 @@ Individual suites (start the servers first, see below):
 | `test/tui_edge_cases_test.py` | context trimming, tool-round limit, mid-stream drop, Ctrl+C mid-stream, resize, connection failure, env-var and `/connect` edge cases |
 | `test/tui_scrollback_cap_test.py` | scrollback buffer stays bounded and the app survives heavy trimming |
 | `test/tui_live_rate_test.py`  | live tokens/s tracks the present speed (reasoning → answer transition) |
+| `test/tui_tools_format_test.py` | `/tools` output: descriptions cut to 2 lines, ellipsised, no dangling dash |
 | `test/stress_pty_test.py`     | measures the render rate while streaming (needs `stress_server.py`) |
 
 Helper servers (started by `run_all_tests.sh`):
@@ -134,6 +135,7 @@ python3 test/trim_server.py     &   # tiny n_ctx -> forces context trimming (:80
 python3 test/toolloop_server.py &   # always returns a tool call (:8095)
 python3 test/drop_server.py     &   # drops the connection mid-stream (:8094)
 python3 test/reason_server.py   &   # slow reasoning -> fast answer (:8093)
+python3 test/longdesc_server.py &   # long tool descriptions (:8092)
 ```
 
 For interactive use:

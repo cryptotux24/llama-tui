@@ -16,6 +16,7 @@ python3 test/trim_server.py     &>/tmp/trim.log     & echo $! > /tmp/trim.pid
 python3 test/toolloop_server.py &>/tmp/toolloop.log & echo $! > /tmp/toolloop.pid
 python3 test/drop_server.py     &>/tmp/drop.log     & echo $! > /tmp/drop.pid
 python3 test/reason_server.py   &>/tmp/reason.log   & echo $! > /tmp/reason.pid
+python3 test/longdesc_server.py &>/tmp/longdesc.log & echo $! > /tmp/longdesc.pid
 python3 test/stress_server.py 8098 1500 4 &>/tmp/stress.log & echo $! > /tmp/stress.pid
 sleep 1
 
@@ -33,12 +34,13 @@ run test/tui_features_test.py
 run test/tui_edge_cases_test.py
 run test/tui_scrollback_cap_test.py
 run test/tui_live_rate_test.py
+run test/tui_tools_format_test.py
 
 echo
 echo "=== streaming speed (render rate while 241 tok/s stream) ==="
 python3 test/stress_pty_test.py 8098 1500 ./llama-tui-dynamic
 
-for f in /tmp/mock.pid /tmp/trim.pid /tmp/toolloop.pid /tmp/drop.pid /tmp/reason.pid /tmp/stress.pid; do
+for f in /tmp/mock.pid /tmp/trim.pid /tmp/toolloop.pid /tmp/drop.pid /tmp/reason.pid /tmp/longdesc.pid /tmp/stress.pid; do
   kill "$(cat $f)" 2>/dev/null
 done
 

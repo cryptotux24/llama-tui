@@ -751,6 +751,10 @@ static void job_tools() {
             return;
         }
         push_line("Available server tools (" + std::to_string(v.arr.size()) + "):", 33, true);
+        int tw, th;
+        get_size(tw, th);
+        // Same minimum as render(), so the pre-wrapped lines are not re-wrapped.
+        const size_t w = (size_t)std::max(tw, 10);
         for (const auto& e : v.arr) {
             std::string name = e.find("tool") ? e.find("tool")->as_string() : "?";
             std::string type = e.find("type") ? e.find("type")->as_string() : "?";
@@ -760,9 +764,42 @@ static void job_tools() {
                     if (const mj::Value* d = fn->find("description")) desc = d->as_string();
                 }
             }
-            size_t sp = desc.find('\n');
-            if (sp != std::string::npos) desc = desc.substr(0, sp);
-            push_line("  " + name + " [" + type + "]" + (desc.empty() ? "" : " - " + desc), 36);
+            // Collapse runs of whitespace (newlines, tabs, multiple spaces)
+            // into single spaces so the description wraps as one flowing text.
+            std::string flat;
+            flat.reserve(desc.size());
+            bool space_pending = false;
+            for (char c : desc) {
+                if (c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v') {
+                    if (!flat.empty()) space_pending = true;
+                } else {
+                    if (space_pending) { flat += ' '; space_pending = false; }
+                    flat += c;
+                }
+            }
+            std::string prefix = "  " + name + " [" + type + "]";
+            if (flat.empty()) {
+                push_line(prefix, 36);
+                continue;
+            }
+            prefix += " - ";
+            const size_t prefix_len = (size_t)cell_count(prefix);
+            // The description fills the rest of the first line; continuation
+            // lines are indented to line up under it (hanging indent).
+            const size_t desc_w = (w > prefix_len + 10) ? (w - prefix_len) : 10;
+            std::vector<std::string> dlines = wrap_text(flat, desc_w);
+            if (dlines.size() > 2) {
+                // Keep at most two lines; mark the cut with an ellipsis.
+                std::string l2 = dlines[1];
+                while (!l2.empty() && l2.back() == ' ') l2.pop_back();
+                if (cell_count(l2) + 1 > desc_w) l2 = trunc_width(l2, desc_w - 1);
+                dlines.resize(2);
+                dlines[1] = l2 + "\xE2\x80\xA6"; // …
+            }
+            push_line(prefix + dlines[0], 36);
+            if (dlines.size() > 1 && !dlines[1].empty()) {
+                push_line(std::string(prefix_len, ' ') + dlines[1], 36);
+            }
         }
     } catch (...) {
         push_line("/tools: invalid JSON", 31);
