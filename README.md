@@ -47,6 +47,12 @@ The project builds **two standalone static binaries** that share the same
 - **Long agentic sessions**: when the context window is exceeded (the last
   request used > 80% of `n_ctx`), old messages are dropped automatically
   (system prompt and recent messages are kept) so sessions can run for hours.
+- **Prompt queue** (`/run`): queue several prompts at once (`/run <prompt>`
+  per prompt). Each queued prompt runs as its own chat turn with a fresh
+  context - the history is reset between prompts (a leading system message
+  is kept) - so long agentic runs do not pollute each other. `/queue` lists
+  the waiting prompts, `/queue rm <n>` removes one, `CTRL+C` kills the whole
+  queue and `/clear` clears history, queue and screen.
 - **Performance display**:
   - `/props`: model path, build info, slots, `n_ctx`.
   - Throughput stats come exclusively from the OpenAI stream (`usage` and
@@ -103,7 +109,7 @@ llama-server -m model.gguf --jinja --tools all
 | Key / Command        | Action                                        |
 |----------------------|-----------------------------------------------|
 | `ENTER`              | send message                                  |
-| `CTRL+C`             | abort the current processing                  |
+| `CTRL+C`             | abort the current processing and clear the `/run` queue |
 | `CTRL+D`             | exit the app (when the input line is empty)   |
 | `/quit`              | exit the app                                  |
 | `←` / `→`            | move cursor in the input line                 |
@@ -119,7 +125,9 @@ llama-server -m model.gguf --jinja --tools all
 | `/props`             | show server properties                        |
 | `/connect`           | (re)connect to the llama.cpp server           |
 | `/connect <url>`     | (re)connect to a different server, e.g. `/connect http://host:8080` (a bare `host:port` gets `http://` prepended) |
-| `/clear`             | delete chat history                           |
+| `/run <prompt>`      | queue a prompt; each queued prompt runs as its own chat turn with a fresh context |
+| `/queue`             | list the queued prompts (`/queue rm <n>` removes one) |
+| `/clear`             | delete chat history, `/run` queue and screen  |
 | `/quit` `/q` `/exit` | exit the app                                  |
 
 ## Tests

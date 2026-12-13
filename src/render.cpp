@@ -94,49 +94,50 @@ namespace {
             while ((int)visible_len(out) < width) out += dash;
         }
         return P.dim(out);
-    }
+                        }
 
-    // Progress bar: filled blocks + light shade, colored by load.
-    std::string bar(double frac, int width, const Painter& P) {
-        frac = std::min(1.0, std::max(0.0, frac));
-        int filled = (int)(frac * width + 0.5);
-        std::string fill = "\xe2\x96\x88";   // █
-        std::string empty = "\xe2\x96\x91";  // ░
-        std::string s;
-        for (int i = 0; i < width; i++) s += i < filled ? fill : empty;
-        if (frac >= 0.9) return P.red(s);
-        if (frac >= 0.7) return P.yellow(s);
-        return P.green(s);
-    }
+                        // Progress bar: filled blocks + light shade, colored by load.
+                        std::string bar(double frac, int width, const Painter& P, bool alarm = true) {
+                            frac = std::min(1.0, std::max(0.0, frac));
+                            int filled = (int)(frac * width + 0.5);
+                            std::string fill = "\xe2\x96\x88";   // █
+                            std::string empty = "\xe2\x96\x91";  // ░
+                            std::string s;
+                            for (int i = 0; i < width; i++) s += i < filled ? fill : empty;
+                            if (!alarm) return P.dim(s); // high-water mark: informational, never red
+                            if (frac >= 0.9) return P.red(s);
+                            if (frac >= 0.7) return P.yellow(s);
+                            return P.green(s);
+                        }
 
-    // 1 -> "1", 1.5 -> "1.5", 0.25 -> "0.25" (no trailing zeros).
-    std::string fmt_double(double v) {
-        char buf[32];
-        snprintf(buf, sizeof(buf), "%.2f", v);
-        std::string s = buf;
-        while (!s.empty() && s.back() == '0') s.pop_back();
-        if (!s.empty() && s.back() == '.') s.pop_back();
-        return s.empty() ? "0" : s;
-    }
+                        // 1 -> "1", 1.5 -> "1.5", 0.25 -> "0.25" (no trailing zeros).
+                        std::string fmt_double(double v) {
+                            char buf[32];
+                            snprintf(buf, sizeof(buf), "%.2f", v);
+                            std::string s = buf;
+                            while (!s.empty() && s.back() == '0') s.pop_back();
+                            if (!s.empty() && s.back() == '.') s.pop_back();
+                            return s.empty() ? "0" : s;
+                        }
 
-    std::string now_hms() {
-        time_t t = time(nullptr);
-        struct tm tm;
-        localtime_r(&t, &tm);
-        char buf[16];
-        strftime(buf, sizeof(buf), "%H:%M:%S", &tm);
-        return buf;
-    }
+                        std::string now_hms() {
+                            time_t t = time(nullptr);
+                            struct tm tm;
+                            localtime_r(&t, &tm);
+                            char buf[16];
+                            strftime(buf, sizeof(buf), "%H:%M:%S", &tm);
+                            return buf;
+                        }
 
-    std::string basename_of(const std::string& path) {
-        size_t slash = path.rfind('/');
-        return slash == std::string::npos ? path : path.substr(slash + 1);
-    }
+                        std::string basename_of(const std::string& path) {
+                            size_t slash = path.rfind('/');
+                            return slash == std::string::npos ? path : path.substr(slash + 1);
+                        }
 
-    // One "label value" line of a panel. Label column is 9 wide.
-    std::string kv(const std::string& label, const std::string& value, const Painter& P) {
-        return "  " + P.label(pad_right(label, 9)) + " " + value;
-    }
+                        // One "label value" line of a panel. Label column is 9 wide.
+                        std::string kv(const std::string& label, const std::string& value, const Painter& P) {
+                            return "  " + P.label(pad_right(label, 9)) + " " + value;
+                        }
 
 } // namespace
 
@@ -169,12 +170,12 @@ std::string build_frame(const Snapshot& s, const RenderOpts& o) {
     }
     if (s.has_slots && !s.slots.empty() && busy > 0 && W >= 60) {
         state += P.dim(" \xc2\xb7 ") + P.green(std::to_string(busy) + "/" +
-                 std::to_string(s.slots.size()) + " busy");
+        std::to_string(s.slots.size()) + " busy");
     }
 
     std::string title = P.bold(" llama-stats") + "  " + P.dim(o.url);
     std::string right = state + (o.paused ? " " + P.yellow("[paused]") : "") +
-                        "  " + P.dim(now_hms());
+    "  " + P.dim(now_hms());
     int gap = W - (int)(visible_len(title) + visible_len(right));
     if (gap < 1) {
         req(title);
@@ -187,7 +188,7 @@ std::string build_frame(const Snapshot& s, const RenderOpts& o) {
     // ---- unreachable: big friendly error --------------------------------
     if (!s.reachable) {
         req(" " + P.red("\xe2\x9c\x97 unreachable") + "  " +
-                       (s.error.empty() ? "server not reachable" : s.error));
+        (s.error.empty() ? "server not reachable" : s.error));
         req(" " + P.dim("is the server running? try:  curl " + o.url + "/health"));
         if (o.show_footer) {
             req(P.dim(" q quit \xc2\xb7 r retry \xc2\xb7 h help"));
@@ -214,7 +215,7 @@ std::string build_frame(const Snapshot& s, const RenderOpts& o) {
         req(kv("build", build, P));
     } else {
         req(kv("model", P.yellow("(no /props: " +
-                       (s.props_error.empty() ? "unavailable" : s.props_error) + ")"), P));
+        (s.props_error.empty() ? "unavailable" : s.props_error) + ")"), P));
     }
 
     // ---- LIVE section ----------------------------------------------------
@@ -234,21 +235,30 @@ std::string build_frame(const Snapshot& s, const RenderOpts& o) {
     }
     req(kv("gen", gen, P));
 
-    req(kv("req", fmt_num(s.requests_processing) + " processing  \xc2\xb7  " +
-                     fmt_num(s.requests_deferred) + " deferred", P));
+    // These counters come from /metrics only; without --metrics they are
+    // unknown, and showing "0" would be wrong.
+    if (s.has_metrics) {
+        req(kv("req", fmt_num(s.requests_processing) + " processing  \xc2\xb7  " +
+        fmt_num(s.requests_deferred) + " deferred", P));
+    } else {
+        req(kv("req", P.dim("-  (needs --metrics)"), P));
+    }
 
     if (s.has_metrics) {
         req(kv("prompt", fmt_tok_s(s.prompt_tps_avg), P));
 
-        // context watermark with bar
+        // Context high-water mark: largest n_tokens any slot has reached since
+        // server start (llamacpp:n_tokens_max). NOT the current fill level -
+        // that is the CTX USED column in the SLOTS table below.
         if (s.n_ctx > 0) {
             double frac = s.n_tokens_max / (double)s.n_ctx;
             char pct[16];
             snprintf(pct, sizeof(pct), "%3.0f%%", 100.0 * frac);
-            req(kv("ctx", fmt_num(s.n_tokens_max) + " / " + fmt_num((double)s.n_ctx) +
-                            "  " + bar(frac, 12, P) + " " + pct, P));
+            req(kv("ctx peak", fmt_num(s.n_tokens_max) + " / " + fmt_num((double)s.n_ctx) +
+            "  " + bar(frac, 12, P, false) + " " + pct +
+            P.dim("  since start"), P));
         } else {
-            req(kv("ctx", "watermark " + fmt_num(s.n_tokens_max), P));
+            req(kv("ctx peak", fmt_num(s.n_tokens_max) + P.dim("  since start"), P));
         }
 
         char buf[128];
@@ -256,7 +266,7 @@ std::string build_frame(const Snapshot& s, const RenderOpts& o) {
         std::string gen_time = buf;
         snprintf(buf, sizeof(buf), "%.1f s", s.prompt_seconds_total);
         opt(kv("totals", fmt_num(s.tokens_predicted_total) + " gen tok / " + gen_time +
-                           "  \xc2\xb7  " + fmt_num(s.prompt_tokens_total) + " prompt tok / " + buf, P));
+        "  \xc2\xb7  " + fmt_num(s.prompt_tokens_total) + " prompt tok / " + buf, P));
 
         snprintf(buf, sizeof(buf), "%.2f busy slots/decode", s.n_busy_slots_per_decode);
         opt(kv("decodes", fmt_num(s.n_decode_total) + "  \xc2\xb7  " + buf, P));
@@ -265,19 +275,19 @@ std::string build_frame(const Snapshot& s, const RenderOpts& o) {
             char pct[32];
             snprintf(pct, sizeof(pct), "%.1f%%", 100.0 * s.spec_accept_ratio);
             opt(kv("spec", fmt_num(s.spec_accepted_total) + " / " +
-                              fmt_num(s.spec_draft_total) + " accepted (" + pct + ")  \xc2\xb7  " +
-                              fmt_num(s.spec_drafts_total) + " verifications", P));
+            fmt_num(s.spec_draft_total) + " accepted (" + pct + ")  \xc2\xb7  " +
+            fmt_num(s.spec_drafts_total) + " verifications", P));
         }
     } else {
         opt("  " + P.dim("--metrics enables cumulative stats; "
-                         "live rate works without --metrics"));
+        "live rate works without --metrics"));
     }
 
     // ---- SLOTS section ---------------------------------------------------
     req(section("SLOTS", W, P));
     if (!s.has_slots) {
         req("  " + P.dim("(no /slots: " +
-                       (s.slots_error.empty() ? "unavailable" : s.slots_error) + ")"));
+        (s.slots_error.empty() ? "unavailable" : s.slots_error) + ")"));
     } else if (s.slots.empty()) {
         req("  " + P.dim("(no slots)"));
     } else {
@@ -291,21 +301,21 @@ std::string build_frame(const Snapshot& s, const RenderOpts& o) {
 
         if (full) {
             req("  " + P.dim(pad_right("#", 2) + "  " + pad_right("STATE", 7) + " " +
-                                pad_left("DECODED", 10) + " " + pad_left("REMAIN", 8) + "  " +
-                                pad_right("CTX USED", 17) + "  " + pad_left("LIVE", 12)));
+            pad_left("DECODED", 10) + " " + pad_left("REMAIN", 8) + "  " +
+            pad_right("CTX USED", 17) + "  " + pad_left("LIVE", 12)));
         } else if (compact) {
             req("  " + P.dim(pad_right("#", 2) + "  " + pad_right("STATE", 7) + " " +
-                                pad_left("DECODED", 9) + "  " +
-                                pad_right("CTX USED", bar_w + 5) + "  " + pad_left("LIVE", 11)));
+            pad_left("DECODED", 9) + "  " +
+            pad_right("CTX USED", bar_w + 5) + "  " + pad_left("LIVE", 11)));
         } else {
             req("  " + P.dim(pad_right("#", 2) + " " + pad_right("STATE", 7) + " " +
-                                pad_left("DECODED", 9) + "  " + pad_left("LIVE", 11)));
+            pad_left("DECODED", 9) + "  " + pad_left("LIVE", 11)));
         }
 
         for (const SlotInfo& si : s.slots) {
             std::string state_str = si.is_processing
-                                        ? P.green(pad_right("\xe2\x97\x8f busy", 7))  // ●
-                                        : P.dim(pad_right("\xe2\x97\x8b idle", 7));   // ○
+            ? P.green(pad_right("\xe2\x97\x8f busy", 7))  // ●
+            : P.dim(pad_right("\xe2\x97\x8b idle", 7));   // ○
             long ctx_max = si.n_ctx > 0 ? si.n_ctx : (s.n_ctx > 0 ? s.n_ctx : 1);
             // Context usage = prompt tokens + tokens decoded so far.
             long ctx_used = si.n_prompt_tokens + si.n_decoded;
@@ -315,9 +325,9 @@ std::string build_frame(const Snapshot& s, const RenderOpts& o) {
             std::string ctx_cell = bar(frac, bar_w, P) + " " + pct;
             std::string decoded = fmt_num((double)si.n_decoded);
             std::string remain = (si.is_processing && si.n_remain >= 0)
-                                     ? fmt_num((double)si.n_remain) : "-";
+            ? fmt_num((double)si.n_remain) : "-";
             std::string live = (si.is_processing && si.live_tps > 0.0)
-                                   ? P.green(fmt_tok_s(si.live_tps)) : "-";
+            ? P.green(fmt_tok_s(si.live_tps)) : "-";
             if (!si.is_processing) {
                 // Idle slot: last values shown dimmed, no live rate.
                 decoded = P.dim(decoded);
@@ -327,10 +337,10 @@ std::string build_frame(const Snapshot& s, const RenderOpts& o) {
             std::string line = "  " + pad_left(std::to_string(si.id), 2) + "  " + state_str + " ";
             if (full) {
                 line += pad_left(decoded, 10) + " " + pad_left(remain, 8) + "  " +
-                        pad_right(ctx_cell, 17) + "  " + pad_left(live, 12);
+                pad_right(ctx_cell, 17) + "  " + pad_left(live, 12);
             } else if (compact) {
                 line += pad_left(decoded, 9) + "  " + pad_right(ctx_cell, bar_w + 5) + "  " +
-                        pad_left(live, 11);
+                pad_left(live, 11);
             } else {
                 line += pad_left(decoded, 9) + "  " + pad_left(live, 11);
             }
@@ -344,7 +354,7 @@ std::string build_frame(const Snapshot& s, const RenderOpts& o) {
         // anything else structural.
         opt(rule(W, P));
         opt(P.dim(" q quit \xc2\xb7 r refresh \xc2\xb7 p pause \xc2\xb7 h help \xc2\xb7 poll " +
-                  fmt_double(o.interval) + "s"));
+        fmt_double(o.interval) + "s"));
     }
 
     // ---- height budget: drop optional lines until the frame fits ---------

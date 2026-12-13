@@ -75,6 +75,15 @@ static std::atomic<bool> g_connecting{false};
 static std::mutex g_msg_mtx;
 static std::vector<mj::Value> g_messages;
 
+// Prompt queue for /run: each queued prompt runs as its own chat turn with a
+// fresh context (the history is reset before the turn). CTRL+C and /clear
+// kill the whole queue.
+static std::mutex g_queue_mtx;
+static std::deque<std::string> g_prompt_queue;
+// Bumped by /clear; the chat worker stops its batch when it changes, so a
+// cleared history is never written to by a turn that was already running.
+static std::atomic<unsigned long long> g_clear_epoch{0};
+
 static std::atomic<bool> g_busy{false};     // a chat turn is running
 static std::atomic<bool> g_aux_busy{false}; // a background command is running
 static std::atomic<bool> g_abort{false};
@@ -117,7 +126,7 @@ static void drain_wake_pipe() {
 // perf thread read them while /set may update them. Defaults in parentheses.
 static std::atomic<long> g_http_timeout{10};      // info fetches: /props, /v1/models, /tools (10 s)
 static std::atomic<long> g_tool_timeout{120};     // tool execution via POST /tools (120 s)
-static std::atomic<int> g_max_tool_rounds{50};    // tool-call rounds per chat turn (50)
+static std::atomic<int> g_max_tool_rounds{300};    // tool-call rounds per chat turn (300)
 static std::atomic<size_t> g_scrollback{50000};   // max chat lines kept in the scrollback (50000; 0 = unlimited)
 
 // API key (from LLAMA_TUI_API_KEY, overridable via /set API_KEY=...). Mutex-
@@ -1252,7 +1261,22 @@ static void trim_history_if_needed(int prompt_n) {
         " older messages (" + std::to_string(g_messages.size()) + " kept)."});
 }
 
-static void chat_worker_run() {
+static size_t queue_size() {
+    std::lock_guard<std::mutex> l(g_queue_mtx);
+    return g_prompt_queue.size();
+}
+
+static size_t clear_queue() {
+    std::lock_guard<std::mutex> l(g_queue_mtx);
+    size_t n = g_prompt_queue.size();
+    g_prompt_queue.clear();
+    return n;
+}
+
+// One chat turn: streams the current g_messages until the assistant answers
+// without tool calls (or the round limit / abort is hit) and commits the turn
+// to the history. The queue loop below calls this once per prompt.
+static void run_chat_turn() {
     std::vector<mj::Value> msgs;
     {
         std::lock_guard<std::mutex> l(g_msg_mtx);
@@ -1518,10 +1542,12 @@ static void chat_worker_run() {
         }
     }
 
-    // Commit the turn to the history.
+    // Commit the turn to the history. The size check guards against /clear
+    // having emptied the history underneath this turn (then the epoch check
+    // in the queue loop stops the batch and the turn is simply dropped).
     {
         std::lock_guard<std::mutex> l(g_msg_mtx);
-        if (completed || msgs.size() > base) {
+        if ((completed || msgs.size() > base) && g_messages.size() >= base) {
             if (!completed) {
                 // some rounds (with tool results) happened before the failure: keep them
                 // and close the turn so the history stays well-formed
@@ -1567,9 +1593,68 @@ static void chat_worker_run() {
     }
 }
 
-static void chat_worker() {
+// The worker loop. A turn started by ENTER (queued == false) runs the current
+// history first; a turn started by /run (queued == true) goes straight to the
+// queue. After that, the queue is drained: every queued prompt starts a new
+// chat - the history is reset (a leading system message is kept) so each
+// prompt runs with a free context. The loop ends when the queue is empty,
+// CTRL+C was pressed (the UI thread then kills the whole queue) or /clear
+// reset everything (epoch change).
+static void chat_worker_run(bool queued) {
+    const unsigned long long epoch0 = g_clear_epoch.load();
+    bool ran_any = false;
+
+    // Plain message turn: the user message is already in g_messages.
+    if (!queued) {
+        {
+            std::lock_guard<std::mutex> l(g_msg_mtx);
+            if (g_messages.empty()) return;
+        }
+        run_chat_turn();
+        ran_any = true;
+        if (g_abort.load()) return;
+        if (g_clear_epoch.load() != epoch0) return;
+    }
+
+    for (;;) {
+        std::string next;
+        {
+            std::lock_guard<std::mutex> l(g_queue_mtx);
+            if (g_prompt_queue.empty()) break;
+            next = g_prompt_queue.front();
+            g_prompt_queue.pop_front();
+        }
+        if (ran_any) push_event({"info", "── new chat (fresh context) ──"});
+        {
+            std::lock_guard<std::mutex> l(g_msg_mtx);
+            // fresh context: drop everything, keep a leading system message
+            mj::Value sys;
+            bool have_sys = false;
+            if (!g_messages.empty()) {
+                const mj::Value* r = g_messages[0].find("role");
+                if (r && r->is_string() && r->str == "system") {
+                    sys = g_messages[0];
+                    have_sys = true;
+                }
+            }
+            g_messages.clear();
+            if (have_sys) g_messages.push_back(sys);
+            mj::Value msg = mj::mkObj();
+            msg["role"] = mj::mkStr("user");
+            msg["content"] = mj::mkStr(next);
+            g_messages.push_back(msg);
+        }
+        push_event({"info", "You: " + next});
+        run_chat_turn();
+        ran_any = true;
+        if (g_abort.load()) break;                  // CTRL+C killed the queue
+        if (g_clear_epoch.load() != epoch0) break;  // /clear reset everything
+    }
+}
+
+static void chat_worker(bool queued) {
     try {
-        chat_worker_run();
+        chat_worker_run(queued);
     } catch (const std::exception& ex) {
         push_event({"error", std::string("Internal error: ") + ex.what()});
     } catch (...) {
@@ -1596,14 +1681,16 @@ static const HelpEntry kHelpCommands[] = {
     {"/props",    "show props"},
     {"/connect",  "reconnect, optionally to a new URL: /connect http://host:port"},
     {"/set",      "override a setting at runtime: /set MAX_TOOL_ROUNDS=123"},
-    {"/clear",    "delete chat history"},
+    {"/run",      "queue a prompt: /run <prompt> (each runs in a fresh chat)"},
+    {"/queue",    "list queued prompts; /queue rm <n> removes one"},
+    {"/clear",    "delete chat history, queue and screen"},
     {"/quit",     "exit the app"},
     {"//text",    "send a message that starts with a slash (\"/text\")"},
 };
 
 static const HelpEntry kHelpKeys[] = {
     {"ENTER",               "send message"},
-    {"CTRL+C",              "abort the current processing"},
+    {"CTRL+C",              "abort the current processing and clear the queue"},
     {"CTRL+D",              "exit the app (when the input line is empty)"},
     {"←/→",                 "move cursor in the input line"},
     {"↑/↓",                 "previous/next input (history)"},
@@ -1735,17 +1822,110 @@ static void run_command(const std::string& cmd) {
         return;
     }
     if (cmd == "/clear") {
-        if (g_busy.load()) {
-            add_line("Busy - please wait for the current response.", 33);
-            return;
-        }
+        // Clear everything: screen, chat history and the /run prompt queue.
+        // A running turn is aborted; the worker notices g_abort and the epoch
+        // change and stops without committing to the cleared history.
+        if (g_busy.load()) g_abort = true;
+        g_clear_epoch.fetch_add(1);
+        clear_queue();
         g_lines.clear();
         g_cur_line = std::string::npos;
         g_cur_reason_line = std::string::npos;
         g_scroll = 0;
         g_last_total = 0;
-        std::lock_guard<std::mutex> l(g_msg_mtx);
-        g_messages.clear();
+        {
+            std::lock_guard<std::mutex> l(g_msg_mtx);
+            g_messages.clear();
+        }
+        g_input.clear();
+        g_input_pos = 0;
+        return;
+    }
+    if (cmd == "/run" || cmd.compare(0, 5, "/run ") == 0) {
+        // /run <prompt>: queue one prompt. Each queued prompt runs as its own
+        // chat turn with a fresh context (see chat_worker_run). If no turn is
+        // running the worker starts immediately; otherwise the running worker
+        // picks the prompt up when it becomes free.
+        std::string arg = (cmd.size() > 5) ? trim_ws(cmd.substr(5)) : std::string();
+        if (arg.empty()) {
+            add_line("Usage: /run <prompt>", 31);
+            return;
+        }
+        if (g_connecting.load()) {
+            add_line("Connecting - please wait.", 33);
+            return;
+        }
+        if (!g_connected.load()) {
+            add_line("Not connected. Run /connect to (re)connect.", 31);
+            return;
+        }
+        if (g_tool_prompt.active) {
+            add_line("Already collecting values for " + g_tool_prompt.server + "." +
+                     g_tool_prompt.tool + " (CTRL+C cancels).", 33);
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> l(g_queue_mtx);
+            g_prompt_queue.push_back(arg);
+        }
+        add_line("Queued (" + std::to_string(queue_size()) + "): " + arg, 33);
+        if (!g_busy.load()) {
+            g_scroll = 0;
+            g_cur_line = std::string::npos;
+            g_abort = false;
+            // wait for the old worker to finish before assigning a new thread
+            if (g_worker.joinable()) g_worker.join();
+            g_busy = true;
+            try {
+                g_worker = std::thread(chat_worker, true);
+            } catch (...) {
+                g_busy = false;
+                add_line("Error: could not start worker thread.", 31);
+            }
+        }
+        return;
+    }
+    if (cmd == "/queue" || cmd.compare(0, 7, "/queue ") == 0) {
+        // /queue        -> list the queued prompts
+        // /queue rm <n> -> remove queued prompt number n (1-based)
+        std::string arg = (cmd.size() > 7) ? trim_ws(cmd.substr(7)) : std::string();
+        if (arg.empty()) {
+            std::lock_guard<std::mutex> l(g_queue_mtx);
+            if (g_prompt_queue.empty()) {
+                add_line("Queue is empty.", 33);
+                return;
+            }
+            add_line("Queued prompts:", 33, true);
+            int i = 1;
+            for (const auto& p : g_prompt_queue) {
+                add_line("  " + std::to_string(i++) + ". " + p, 36);
+            }
+            add_line("Remove one: /queue rm <n>", 90);
+            return;
+        }
+        if (arg == "rm" || arg.compare(0, 3, "rm ") == 0) {
+            std::string num = (arg.size() > 3) ? trim_ws(arg.substr(3)) : std::string();
+            bool ok = !num.empty();
+            for (char ch : num) {
+                if (ch < '0' || ch > '9') { ok = false; break; }
+            }
+            if (!ok) {
+                add_line("Usage: /queue rm <n>  (n is the number shown by /queue)", 31);
+                return;
+            }
+            long n = std::atol(num.c_str());
+            std::lock_guard<std::mutex> l(g_queue_mtx);
+            if (n < 1 || (size_t)n > g_prompt_queue.size()) {
+                add_line("No prompt " + std::to_string(n) + " in the queue (" +
+                         std::to_string(g_prompt_queue.size()) + " queued).", 31);
+                return;
+            }
+            std::string removed = g_prompt_queue[(size_t)n - 1];
+            g_prompt_queue.erase(g_prompt_queue.begin() + (n - 1));
+            add_line("Removed: " + removed, 32);
+            return;
+        }
+        add_line("Usage: /queue | /queue rm <n>", 31);
         return;
     }
     if (cmd == "/set" || cmd.compare(0, 5, "/set ") == 0) {
@@ -1898,7 +2078,7 @@ static void submit() {
     if (g_worker.joinable()) g_worker.join();
     g_busy = true;
     try {
-        g_worker = std::thread(chat_worker);
+        g_worker = std::thread(chat_worker, false);
     } catch (...) {
         g_busy = false;
         std::lock_guard<std::mutex> l(g_msg_mtx);
@@ -1990,7 +2170,10 @@ static void handle_keys(const std::string& incoming) {
 
         if (g_in_paste) {
             if (c == 3) { // Ctrl+C: abort the current processing (don't exit)
-                if (g_busy.load()) g_abort = true;
+                if (g_busy.load()) {
+                    g_abort = true;
+                    clear_queue(); // kill the whole /run queue
+                }
                 continue;
             }
             if (c == 27) {
@@ -2054,7 +2237,15 @@ static void handle_keys(const std::string& incoming) {
                 add_line("Tool call cancelled.", 33);
             } else if (g_busy.load()) {
                 // The chat worker notices g_abort, stops the turn and resets it.
+                // The whole /run queue is killed with it.
                 g_abort = true;
+                size_t dropped = clear_queue();
+                add_line(dropped > 0
+                    ? "Aborting - queue cleared (" + std::to_string(dropped) + " prompts dropped)."
+                    : "Aborting.", 33);
+            } else if (queue_size() > 0) {
+                size_t dropped = clear_queue();
+                add_line("Queue cleared (" + std::to_string(dropped) + " prompts dropped).", 33);
             } else {
                 add_line("Nothing to abort.", 33);
             }
@@ -2204,13 +2395,13 @@ static void print_usage() {
         "  LLAMA_TUI_API_KEY=         API-Key if needed\n"
         "  LLAMA_TUI_HTTP_TIMEOUT=    info fetch timeout in s (default 10)\n"
         "  LLAMA_TUI_TOOL_TIMEOUT=    tool execution timeout in s (default 120)\n"
-        "  LLAMA_TUI_MAX_TOOL_ROUNDS= tool rounds per chat turn (default 50)\n"
+        "  LLAMA_TUI_MAX_TOOL_ROUNDS= tool rounds per chat turn (default 300)\n"
         "  LLAMA_TUI_CONNECT_TIMEOUT= TCP connect timeout in s (default 30)\n"
         "  LLAMA_TUI_SSE_TIMEOUT=     chat stream deadline in s (default 1800)\n"
         "  LLAMA_TUI_SCROLLBACK=      max chat lines kept (default 50000, 0=unlimited)\n"
         "\n"
         "  All of these can be changed while running with /set NAME=value\n"
-        "  (NAME without the LLAMA_TUI_ prefix), e.g. /set MAX_TOOL_ROUNDS=123\n"
+        "  (NAME without the LLAMA_TUI_ prefix), e.g. /set MAX_TOOL_ROUNDS=1000\n"
         "\n"
         "Inside App:\n"
         "\n");
@@ -2241,13 +2432,13 @@ int main(int argc, char** argv) {
     // Configurable limits/timeouts (defaults in parentheses):
     //   LLAMA_TUI_HTTP_TIMEOUT=      info fetch timeout (10 s)
     //   LLAMA_TUI_TOOL_TIMEOUT=      tool execution timeout (120 s)
-    //   LLAMA_TUI_MAX_TOOL_ROUNDS=   tool rounds per chat turn (50)
+    //   LLAMA_TUI_MAX_TOOL_ROUNDS=   tool rounds per chat turn (300)
     //   LLAMA_TUI_CONNECT_TIMEOUT=   TCP connect timeout (30 s)
     //   LLAMA_TUI_SSE_TIMEOUT=       overall chat stream deadline (1800 s)
     //   LLAMA_TUI_SCROLLBACK=        max chat lines kept (50000; 0 = unlimited)
     g_http_timeout = env_long("LLAMA_TUI_HTTP_TIMEOUT", 10);
     g_tool_timeout = env_long("LLAMA_TUI_TOOL_TIMEOUT", 120);
-    g_max_tool_rounds = (int)env_long("LLAMA_TUI_MAX_TOOL_ROUNDS", 50);
+    g_max_tool_rounds = (int)env_long("LLAMA_TUI_MAX_TOOL_ROUNDS", 300);
     http_set_connect_timeout(env_long("LLAMA_TUI_CONNECT_TIMEOUT", 30));
     http_set_sse_deadline(env_long("LLAMA_TUI_SSE_TIMEOUT", 1800));
     if (const char* sb = std::getenv("LLAMA_TUI_SCROLLBACK")) {
