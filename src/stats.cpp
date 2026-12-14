@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <cmath>
 #include <algorithm>
+#include <set>
 
 static double monotonic_now() {
     struct timespec ts;
@@ -21,7 +22,9 @@ Collector::Collector(std::string url, std::string api_key, long timeout_sec, dou
 HttpResult Collector::get(const std::string& path) {
     HttpHeaderList hdrs;
     if (!api_key_.empty()) hdrs.push_back({"Authorization", "Bearer " + api_key_});
-    return http_request(url_ + path, "GET", "", hdrs, timeout_);
+    // Status endpoints return small JSON; cap the body so a hostile server
+    // cannot make us buffer (and then parse/amplify) hundreds of MB.
+    return http_request(url_ + path, "GET", "", hdrs, timeout_, nullptr, kHttpJsonBodyCap);
 }
 
 void Collector::note_history(double now, long total_decoded) {
@@ -86,14 +89,14 @@ Snapshot Collector::collect() {
             if (!err.empty()) {
                 s.props_error = "bad JSON: " + err;
             } else {
-                s.raw_props = v;
+                s.raw_props = std::move(v); // move, don't copy (the body can be MBs)
                 s.has_props = true;
                 if (const mj::Value* mp = s.raw_props.find("model_path")) s.model_path = mp->as_string();
                 if (const mj::Value* bi = s.raw_props.find("build_info")) s.build_info = bi->as_string();
                 if (const mj::Value* sl = s.raw_props.find("is_sleeping")) s.is_sleeping = sl->as_bool();
-                if (const mj::Value* ts = s.raw_props.find("total_slots")) s.total_slots = (long)ts->as_number();
+                if (const mj::Value* ts = s.raw_props.find("total_slots")) s.total_slots = mj::clamp_l(ts->as_number());
                 if (const mj::Value* dgs = s.raw_props.find("default_generation_settings")) {
-                    if (const mj::Value* nc = dgs->find("n_ctx")) s.n_ctx = (long)nc->as_number();
+                    if (const mj::Value* nc = dgs->find("n_ctx")) s.n_ctx = mj::clamp_l(nc->as_number());
                 }
                 // Cache for later polls (a failed fetch stays uncached).
                 cached_props_ = s.raw_props;
@@ -131,23 +134,24 @@ Snapshot Collector::collect() {
         } else {
             s.raw_slots = v;
             s.has_slots = true;
+            std::set<long> seen_ids; // slot ids present in this response (for pruning)
             for (const mj::Value& item : s.raw_slots.arr) {
                 SlotInfo si;
-                if (const mj::Value* x = item.find("id")) si.id = (long)x->as_number();
-                if (const mj::Value* x = item.find("id_task")) si.id_task = (long)x->as_number();
-                if (const mj::Value* x = item.find("n_ctx")) si.n_ctx = (long)x->as_number();
+                if (const mj::Value* x = item.find("id")) si.id = mj::clamp_l(x->as_number());
+                if (const mj::Value* x = item.find("id_task")) si.id_task = mj::clamp_l(x->as_number());
+                if (const mj::Value* x = item.find("n_ctx")) si.n_ctx = mj::clamp_l(x->as_number());
                 if (const mj::Value* x = item.find("is_processing")) si.is_processing = x->as_bool();
                 if (const mj::Value* x = item.find("n_prompt_tokens")) {
-                    si.n_prompt_tokens = (long)x->as_number();
+                    si.n_prompt_tokens = mj::clamp_l(x->as_number());
                 }
                 // next_token: an object on older servers, an array on newer
                 // ones (one entry per output sequence). Sum n_decoded over
                 // all entries; take n_remain from the first entry that has one.
                 if (const mj::Value* nt = item.find("next_token")) {
                     auto parse_nt = [&](const mj::Value& v) {
-                        if (const mj::Value* x = v.find("n_decoded")) si.n_decoded += (long)x->as_number();
+                        if (const mj::Value* x = v.find("n_decoded")) si.n_decoded += mj::clamp_l(x->as_number());
                         if (si.n_remain < 0) {
-                            if (const mj::Value* x = v.find("n_remain")) si.n_remain = (long)x->as_number();
+                            if (const mj::Value* x = v.find("n_remain")) si.n_remain = mj::clamp_l(x->as_number());
                         }
                     };
                     if (nt->is_array()) {
@@ -160,6 +164,7 @@ Snapshot Collector::collect() {
                     if (const mj::Value* x = params->find("temperature")) si.temperature = x->as_number();
                 }
                 total_decoded += si.n_decoded;
+                seen_ids.insert(si.id);
                 auto& q = slot_history_[si.id];
                 q.push_back({now, si.n_decoded, si.is_processing});
                 // Per-slot live rate: only meaningful while the slot is
@@ -179,6 +184,13 @@ Snapshot Collector::collect() {
                     }
                 }
                 s.slots.push_back(si);
+            }
+            // Drop the history of slot ids that the latest response no longer
+            // reports. Without this, a server that rotates slot ids would grow
+            // slot_history_ on every poll (unbounded memory).
+            for (auto it = slot_history_.begin(); it != slot_history_.end();) {
+                if (seen_ids.count(it->first)) ++it;
+                else it = slot_history_.erase(it);
             }
         }
     } else {
@@ -283,7 +295,13 @@ mj::Value Snapshot::to_json(const std::string& server) const {
     root["props"] = has_props ? raw_props : mj::Value();
     root["slots"] = has_slots ? raw_slots : mj::Value();
 
-    mj::Value metrics_json = mj::Value::mkObj();
+    // Build the metrics object without Value::operator[]: that searches the
+    // key list linearly, which makes the whole object quadratic in the number
+    // of distinct metric names. An index map gives O(log n) lookup while the
+    // entry vector keeps the original sample order (last sample per name wins,
+    // exactly as the operator[] version did).
+    std::vector<std::pair<std::string, mj::Value>> entries;
+    std::map<std::string, size_t> index;
     for (const PromSample& smp : metrics) {
         mj::Value v = mj::Value::mkNum(smp.value);
         if (!smp.labels.empty()) {
@@ -293,8 +311,16 @@ mj::Value Snapshot::to_json(const std::string& server) const {
             }
             v["labels"] = labels;
         }
-        metrics_json[smp.name] = v;
+        auto it = index.find(smp.name);
+        if (it != index.end()) {
+            entries[it->second].second = std::move(v);
+        } else {
+            index[smp.name] = entries.size();
+            entries.emplace_back(smp.name, std::move(v));
+        }
     }
+    mj::Value metrics_json = mj::Value::mkObj();
+    metrics_json.obj = std::move(entries);
     root["metrics"] = metrics_json;
 
     mj::Value derived = mj::Value::mkObj();
@@ -322,7 +348,9 @@ mj::Value Snapshot::to_json(const std::string& server) const {
 std::string fmt_num(double v) {
     bool neg = v < 0;
     double a = std::fabs(v);
-    long long ip = (long long)a;
+    // Clamp before casting: a server-supplied counter of e.g. 1e30 (or NaN/inf)
+    // would otherwise be undefined behaviour when converted to long long.
+    long long ip = mj::clamp_ll(a);
     std::string intpart = std::to_string(ip);
     std::string out;
     int count = 0;

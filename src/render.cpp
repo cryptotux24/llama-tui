@@ -1,4 +1,5 @@
 #include "render.hpp"
+#include "sanitize.hpp"
 
 #include <cstdio>
 #include <ctime>
@@ -188,7 +189,7 @@ std::string build_frame(const Snapshot& s, const RenderOpts& o) {
     // ---- unreachable: big friendly error --------------------------------
     if (!s.reachable) {
         req(" " + P.red("\xe2\x9c\x97 unreachable") + "  " +
-        (s.error.empty() ? "server not reachable" : s.error));
+        (s.error.empty() ? "server not reachable" : sanitize_text(s.error)));
         req(" " + P.dim("is the server running? try:  curl " + o.url + "/health"));
         if (o.show_footer) {
             req(P.dim(" q quit \xc2\xb7 r retry \xc2\xb7 h help"));
@@ -207,15 +208,17 @@ std::string build_frame(const Snapshot& s, const RenderOpts& o) {
     // ---- SERVER section --------------------------------------------------
     req(section("SERVER", W, P));
     if (s.has_props) {
-        req(kv("model", s.model_path.empty() ? "?" : basename_of(s.model_path), P));
-        std::string build = s.build_info.empty() ? "-" : s.build_info;
+        // Server-supplied strings go through the sanitiser: a hostile server
+        // must not be able to emit terminal control sequences here.
+        req(kv("model", s.model_path.empty() ? "?" : sanitize_text(basename_of(s.model_path)), P));
+        std::string build = s.build_info.empty() ? "-" : sanitize_text(s.build_info);
         if (s.total_slots > 0) build += "  \xc2\xb7  " + std::to_string(s.total_slots) + " slots";
         if (s.n_ctx > 0) build += "  \xc2\xb7  n_ctx " + fmt_num((double)s.n_ctx);
         if (s.has_lora) build += "  \xc2\xb7  lora " + std::to_string(s.lora_count);
         req(kv("build", build, P));
     } else {
         req(kv("model", P.yellow("(no /props: " +
-        (s.props_error.empty() ? "unavailable" : s.props_error) + ")"), P));
+        (s.props_error.empty() ? "unavailable" : sanitize_text(s.props_error)) + ")"), P));
     }
 
     // Uptime: exact tool uptime (seconds since llama-stats started).
@@ -290,7 +293,7 @@ std::string build_frame(const Snapshot& s, const RenderOpts& o) {
     req(section("SLOTS", W, P));
     if (!s.has_slots) {
         req("  " + P.dim("(no /slots: " +
-        (s.slots_error.empty() ? "unavailable" : s.slots_error) + ")"));
+        (s.slots_error.empty() ? "unavailable" : sanitize_text(s.slots_error)) + ")"));
     } else if (s.slots.empty()) {
         req("  " + P.dim("(no slots)"));
     } else {

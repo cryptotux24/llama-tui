@@ -21,6 +21,7 @@
 
 #include "json.hpp"
 #include "http.hpp"
+#include "sanitize.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -205,6 +206,21 @@ static std::string trim_ws(const std::string& s) {
     return s.substr(b, e - b);
 }
 
+// True when the command sets the API key ("/set API_KEY=...", any case and
+// with an optional LLAMA_TUI_ prefix - the same normalisation handle_set uses).
+// Such commands are kept out of the input history: otherwise the up-arrow
+// would reveal the key on screen.
+static bool sets_api_key(const std::string& text) {
+    if (text.size() < 5 || text.compare(0, 5, "/set ") != 0) return false;
+    std::string arg = trim_ws(text.substr(5));
+    size_t eq = arg.find('=');
+    if (eq == std::string::npos) return false;
+    std::string name = trim_ws(arg.substr(0, eq));
+    for (auto& c : name) c = (char)std::toupper((unsigned char)c);
+    if (name.size() > 10 && name.compare(0, 10, "LLAMA_TUI_") == 0) name = name.substr(10);
+    return name == "API_KEY";
+}
+
 // Rough width table, only used when wcwidth() has no answer (e.g. glibc in the
 // "C" locale returns -1 for every non-ASCII character).
 static int fallback_width(uint32_t cp) {
@@ -288,29 +304,10 @@ static std::string slice_cells(const std::string& s, size_t start, size_t count)
 }
 
 // Make untrusted text (model output, tool results, server strings) safe to
-// print: no terminal control sequences, no layout-breaking control characters.
-// Keeps '\n'; tabs become spaces; invalid UTF-8 becomes U+FFFD.
+// print. The implementation is shared with llama-stats (sanitize.hpp) so both
+// binaries strip terminal control sequences identically.
 static std::string sanitize(const std::string& s) {
-    std::string out;
-    out.reserve(s.size());
-    for (size_t i = 0; i < s.size();) {
-        uint32_t cp; size_t len;
-        bool ok = utf8_next(s, i, cp, len);
-        if (!ok) {
-            out += "\xEF\xBF\xBD";
-        } else if (cp == '\n') {
-            out += '\n';
-        } else if (cp == '\t') {
-            out += "    ";
-        } else if (cp < 0x20 || cp == 0x7F || (cp >= 0x80 && cp < 0xA0) ||
-            (cp >= 0x202A && cp <= 0x202E) || (cp >= 0x2066 && cp <= 0x2069)) {
-            // ESC, CR, other C0/C1 controls and bidi overrides are dropped
-            } else {
-                out.append(s, i, len);
-            }
-            i += len;
-    }
-    return out;
+    return sanitize_text(s);
 }
 
 // Word wrap at spaces when possible, otherwise at the cell limit.
@@ -668,7 +665,7 @@ struct ServerInfo {
 // Talks to the server only; touches no global state (runs on the aux thread).
 static bool fetch_server_info(ServerInfo& si, std::string& err) {
     const std::string url = get_url();
-    HttpResult r = http_request(url + "/props", "GET", "", auth_headers(), g_http_timeout, is_aborted);
+    HttpResult r = http_request(url + "/props", "GET", "", auth_headers(), g_http_timeout, is_aborted, kHttpJsonBodyCap);
     if (!r.ok()) {
         err = r.error.empty() ? ("HTTP " + std::to_string(r.status)) : r.error;
         return false;
@@ -682,13 +679,13 @@ static bool fetch_server_info(ServerInfo& si, std::string& err) {
     }
     if (const mj::Value* v = p.find("model_path")) si.model_path = v->as_string();
     if (const mj::Value* v = p.find("build_info")) si.build_info = v->as_string();
-    if (const mj::Value* v = p.find("total_slots")) si.total_slots = (int)v->as_number();
+    if (const mj::Value* v = p.find("total_slots")) si.total_slots = mj::clamp_i(v->as_number());
     if (const mj::Value* dgs = p.find("default_generation_settings")) {
-        if (const mj::Value* nc = dgs->find("n_ctx")) si.n_ctx = (int)nc->as_number();
+        if (const mj::Value* nc = dgs->find("n_ctx")) si.n_ctx = mj::clamp_i(nc->as_number());
     }
 
     // model ID via /v1/models
-    HttpResult m = http_request(url + "/v1/models", "GET", "", auth_headers(), g_http_timeout, is_aborted);
+    HttpResult m = http_request(url + "/v1/models", "GET", "", auth_headers(), g_http_timeout, is_aborted, kHttpJsonBodyCap);
     if (m.ok()) {
         try {
             mj::Value mv = mj::parse(m.body);
@@ -722,7 +719,7 @@ static bool fetch_server_info(ServerInfo& si, std::string& err) {
     }
 
     // fetch tools from the server (GET /tools) and adopt them as OpenAI definitions
-    HttpResult t = http_request(url + "/tools", "GET", "", auth_headers(), g_http_timeout, is_aborted);
+    HttpResult t = http_request(url + "/tools", "GET", "", auth_headers(), g_http_timeout, is_aborted, kHttpJsonBodyCap);
     if (t.ok()) {
         try {
             mj::Value tv = mj::parse(t.body);
@@ -863,7 +860,7 @@ static void exec_manual_tool(const std::string& server, const std::string& tool,
     body["tool"] = mj::mkStr(tool);
     body["params"] = params;
     HttpResult r = http_request(get_url() + "/tools", "POST", mj::dump(body),
-                                auth_headers(), g_tool_timeout, is_aborted);
+                                auth_headers(), g_tool_timeout, is_aborted, kHttpJsonBodyCap);
     std::string result;
     if (r.ok()) {
         bool have_plain = false;
@@ -954,7 +951,7 @@ static std::string mcp_server_of(const mj::Value& e) {
     return "(unknown)"; // type "mcp" but no "<server>_<tool>" name to go by
 }
 static void job_tools(const std::string& server, const std::string& tool) {
-    HttpResult r = http_request(get_url() + "/tools", "GET", "", auth_headers(), g_http_timeout, is_aborted);
+    HttpResult r = http_request(get_url() + "/tools", "GET", "", auth_headers(), g_http_timeout, is_aborted, kHttpJsonBodyCap);
     if (!r.ok()) {
         push_line("/tools failed: " + (r.error.empty() ? std::to_string(r.status) : r.error), 31);
         return;
@@ -1092,7 +1089,7 @@ static void job_tools(const std::string& server, const std::string& tool) {
 }
 
 static void job_props() {
-    HttpResult r = http_request(get_url() + "/props", "GET", "", auth_headers(), g_http_timeout, is_aborted);
+    HttpResult r = http_request(get_url() + "/props", "GET", "", auth_headers(), g_http_timeout, is_aborted, kHttpJsonBodyCap);
     if (!r.ok()) {
         push_line("/props failed: " + (r.error.empty() ? std::to_string(r.status) : r.error), 31);
         return;
@@ -1103,10 +1100,10 @@ static void job_props() {
         if (const mj::Value* v = p.find("model_path")) push_line("  Model: " + v->as_string(), 36);
         if (const mj::Value* v = p.find("build_info")) push_line("  Build: " + v->as_string(), 36);
         if (const mj::Value* v = p.find("total_slots"))
-            push_line("  Slots: " + std::to_string((int)v->as_number()), 36);
+            push_line("  Slots: " + std::to_string(mj::clamp_i(v->as_number())), 36);
         if (const mj::Value* dgs = p.find("default_generation_settings")) {
             if (const mj::Value* nc = dgs->find("n_ctx"))
-                push_line("  n_ctx: " + std::to_string((int)nc->as_number()), 36);
+                push_line("  n_ctx: " + std::to_string(mj::clamp_i(nc->as_number())), 36);
         }
         if (const mj::Value* v = p.find("is_sleeping"))
             push_line(std::string("  sleeping: ") + (v->as_bool() ? "yes" : "no"), 36);
@@ -1211,7 +1208,8 @@ static mj::Value make_assistant(const std::string& text) {
 // and the history stays well-formed.
 static void trim_history_if_needed(int prompt_n) {
     const int n_ctx = g_n_ctx.load();
-    if (n_ctx <= 0 || prompt_n * 5 <= n_ctx * 4) return; // below 80% of the window
+    // 64-bit: n_ctx * 4 overflows int for n_ctx above ~536 million.
+    if (n_ctx <= 0 || (long long)prompt_n * 5 <= (long long)n_ctx * 4) return; // below 80% of the window
     std::lock_guard<std::mutex> l(g_msg_mtx);
     if (g_messages.size() < 4) return; // nothing sensible to trim
     // budget in chars (~4 chars per token)
@@ -1380,10 +1378,10 @@ static void run_chat_turn() {
                                if (const mj::Value* u = v.find("usage")) {
                                    if (u->is_object()) {
                                        if (const mj::Value* pt = u->find("prompt_tokens")) {
-                                           if (pt->is_number()) turn_prompt_tokens = (long long)pt->as_number();
+                                           if (pt->is_number()) turn_prompt_tokens = mj::clamp_ll(pt->as_number());
                                        }
                                        if (const mj::Value* ct = u->find("completion_tokens")) {
-                                           if (ct->is_number()) turn_completion_tokens = (long long)ct->as_number();
+                                           if (ct->is_number()) turn_completion_tokens = mj::clamp_ll(ct->as_number());
                                        }
                                    }
                                }
@@ -1411,7 +1409,7 @@ static void run_chat_turn() {
                                    for (const auto& tc : tcs->arr) {
                                        int idx = 0;
                                        if (const mj::Value* ix = tc.find("index")) {
-                                           idx = (int)ix->as_number();
+                                           idx = mj::clamp_i(ix->as_number());
                                        }
                                        if (idx < 0) idx = (int)calls.size();
                                        if (idx > 256) continue; // sanity limit
@@ -1474,7 +1472,7 @@ static void run_chat_turn() {
 
         if (!timings.is_null()) {
             if (const mj::Value* pn = timings.find("prompt_n")) {
-                if (pn->is_number()) last_prompt_n = (int)pn->as_number();
+                if (pn->is_number()) last_prompt_n = mj::clamp_i(pn->as_number());
             }
             if (const mj::Value* pps = timings.find("predicted_per_second")) {
                 if (pps->is_number()) turn_pred_per_second = pps->as_number();
@@ -1511,7 +1509,7 @@ static void run_chat_turn() {
                 body["tool"] = mj::mkStr(tc.name);
                 body["params"] = params;
                 HttpResult r = http_request(url + "/tools", "POST", mj::dump(body),
-                                            auth_headers(), g_tool_timeout, is_aborted);
+                                            auth_headers(), g_tool_timeout, is_aborted, kHttpJsonBodyCap);
                 if (r.ok()) {
                     bool have_plain = false;
                     try {
@@ -2078,7 +2076,10 @@ static void submit() {
     bool is_command = text[0] == '/' && !(text.size() >= 2 && text[1] == '/');
     if (is_command) {
         // Commands join the input history too, so ↑/↓ cycles through them.
-        if (g_history.empty() || g_history.back() != text) g_history.push_back(text);
+        // Exception: /set API_KEY=... stays out of the history so the up-arrow
+        // cannot reveal the key on screen.
+        if (!sets_api_key(text) && (g_history.empty() || g_history.back() != text))
+            g_history.push_back(text);
         g_input.clear();
         g_input_pos = 0;
         g_hist_idx = -1;
@@ -2208,6 +2209,15 @@ static void handle_keys(const std::string& incoming) {
     static const std::string kPasteEnd = "\x1b[201~";
     std::string data = g_key_pending + incoming;
     g_key_pending.clear();
+    // Set once the paste-end marker has been seen in this read. A pasted text
+    // can contain a literal ESC[201~, which ends paste mode early and is
+    // indistinguishable from the real marker. Everything after it in the same
+    // read is then untrusted: control keys (Enter, Ctrl+U, Ctrl+D, ...) are
+    // ignored so copied web text cannot run commands or clear/exit the line.
+    // Printable bytes still land in the input line, where they are visible.
+    // Multi-line /run pastes are unaffected: their newlines arrive before the
+    // end marker, and the submitting ENTER is a later read.
+    bool after_paste_end = false;
 
     for (size_t i = 0; i < data.size(); i++) {
         unsigned char c = (unsigned char)data[i];
@@ -2228,6 +2238,7 @@ static void handle_keys(const std::string& incoming) {
                 }
                 if (data.compare(i, kPasteEnd.size(), kPasteEnd) == 0) {
                     g_in_paste = false;
+                    after_paste_end = true;
                     i += kPasteEnd.size() - 1;
                 }
                 continue; // any other ESC inside a paste is dropped
@@ -2244,6 +2255,11 @@ static void handle_keys(const std::string& incoming) {
             }
             continue;
         }
+
+        // After a paste-end marker in this read: drop control keys (Enter,
+        // Ctrl+U/D/W/..., ESC sequences, DEL) so an injected marker cannot turn
+        // the rest of the pasted text into typed commands.
+        if (after_paste_end && (c < 32 || c == 127)) continue;
 
         if (c == 27) { // ESC: CSI / SS3 sequences (arrows, Home/End, Delete, ...)
             if (i + 1 >= data.size()) { // lone ESC or the start of a split sequence

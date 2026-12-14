@@ -2,6 +2,16 @@ CXX ?= g++
 CXXFLAGS ?= -std=c++17 -O2 -Wall -Wextra
 LDFLAGS ?= -pthread
 
+# Build hardening (always on, on top of whatever CXXFLAGS/LDFLAGS the user
+# passes):
+#   -fstack-protector-strong  stack canaries against buffer overflows
+#   -D_FORTIFY_SOURCE=2       checked libc string/buffer functions (needs -O2,
+#                             which CXXFLAGS already sets)
+#   -Wl,-z,relro,-z,now       full RELRO: GOT read-only + bind-now, so the
+#                             loader cannot be tricked into late relocations
+HARDENING_CXX := -fstack-protector-strong -D_FORTIFY_SOURCE=2
+HARDENING_LD  := -Wl,-z,relro,-z,now
+
 # Shared libraries (identical for both binaries - no code duplication).
 LIB_SRC := src/http.cpp
 LIB_HDR := src/http.hpp src/json.hpp
@@ -23,17 +33,22 @@ STATS_HDR := src/prom.hpp src/stats.hpp src/render.hpp src/tui.hpp
 # std::thread in a static binary may additionally need
 #   -Wl,--whole-archive -lpthread -Wl,--no-whole-archive
 # (pass it via LDFLAGS). Use `make dynamic` for glibc systems.
-# -no-pie gives the classic, most universal "statically linked" ELF.
-STATIC_FLAGS := -static -no-pie
+#
+# -static-pie: statically linked AND position-independent, so the kernel can
+# still apply ASLR to the binary (a plain -static -no-pie ELF is loaded at a
+# fixed address). musl and modern glibc/binutils support it. If your toolchain
+# lacks static-PIE support, fall back to the classic (non-ASLR) static ELF:
+#   make STATIC_FLAGS="-static -no-pie"
+STATIC_FLAGS := -static-pie
 
 all: llama-tui llama-stats
 
 llama-tui: $(TUI_SRC) $(LIB_SRC) $(LIB_HDR)
-	$(CXX) $(CXXFLAGS) $(STATIC_FLAGS) $(LDFLAGS) -o $@ $(TUI_SRC) $(LIB_SRC)
+	$(CXX) $(CXXFLAGS) $(HARDENING_CXX) $(STATIC_FLAGS) $(LDFLAGS) $(HARDENING_LD) -o $@ $(TUI_SRC) $(LIB_SRC)
 
 # Standalone static binary for the dashboard; shares http/json with llama-tui.
 llama-stats: $(STATS_SRC) $(LIB_SRC) $(LIB_HDR) $(STATS_HDR)
-	$(CXX) $(CXXFLAGS) $(STATIC_FLAGS) $(LDFLAGS) -o $@ $(STATS_SRC) $(LIB_SRC)
+	$(CXX) $(CXXFLAGS) $(HARDENING_CXX) $(STATIC_FLAGS) $(LDFLAGS) $(HARDENING_LD) -o $@ $(STATS_SRC) $(LIB_SRC)
 
 # Release build: static + stripped (smaller)
 release: all
@@ -43,10 +58,10 @@ release: all
 # Each has its own output name so it never shadows the static binary in make's
 # up-to-date check.
 llama-tui-dynamic: $(TUI_SRC) $(LIB_SRC) $(LIB_HDR)
-	$(CXX) $(CXXFLAGS) $(LDFLAGS) -o $@ $(TUI_SRC) $(LIB_SRC)
+	$(CXX) $(CXXFLAGS) $(HARDENING_CXX) $(LDFLAGS) $(HARDENING_LD) -o $@ $(TUI_SRC) $(LIB_SRC)
 
 llama-stats-dynamic: $(STATS_SRC) $(LIB_SRC) $(LIB_HDR) $(STATS_HDR)
-	$(CXX) $(CXXFLAGS) $(LDFLAGS) -o $@ $(STATS_SRC) $(LIB_SRC)
+	$(CXX) $(CXXFLAGS) $(HARDENING_CXX) $(LDFLAGS) $(HARDENING_LD) -o $@ $(STATS_SRC) $(LIB_SRC)
 
 dynamic: llama-tui-dynamic llama-stats-dynamic
 

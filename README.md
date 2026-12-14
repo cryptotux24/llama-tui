@@ -258,9 +258,13 @@ watch -n 2 llama-stats --plain --no-color            # classic watch loop
 ```
 
 Options: `URL`/`--url`, `--interval S` (default 1.0), `--window S` (sliding
-window for live rates, default 3.0), `--timeout S` (default 5), `--api-key
-KEY`, `--no-color`. Exit status: `0` reachable, `1` unreachable, `2` usage
-error. Keys in the TUI: `q`/Ctrl-C quit, `r` refresh, `p` pause, `h`/`?` help.
+window for live rates, default 3.0), `--timeout S` (default 5), `--api-key-file
+F` (read the bearer token from the first line of file `F`), `--no-color`. The
+API key is taken from `--api-key-file` or the `LLAMA_STATS_API_KEY` environment
+variable - never from `--api-key` on the command line, because argv is visible
+to other local users via the process list. Exit status: `0` reachable,
+`1` unreachable, `2` usage error. Keys in the TUI: `q`/Ctrl-C quit, `r` refresh,
+`p` pause, `h`/`?` help.
 
 ## Structure
 

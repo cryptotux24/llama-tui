@@ -16,6 +16,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <fstream>
 #include <unistd.h>
 #include <chrono>
 #include <thread>
@@ -82,7 +83,9 @@ namespace {
                 "  --interval S     polling interval in seconds (default 1.0)\n"
                 "  --window S       sliding window for live token rates (default 3.0)\n"
                 "  --timeout S      HTTP timeout in seconds (default 5)\n"
-                "  --api-key KEY    bearer token (or $LLAMA_STATS_API_KEY)\n"
+                "  --api-key-file F read the bearer token from file F (first line)\n"
+                "                   (or set $LLAMA_STATS_API_KEY; a bare --api-key is\n"
+                "                   rejected because argv is visible in the process list)\n"
                 "  --json           print one JSON snapshot and exit (pipe into jq)\n"
                 "  --plain          print one plain-text snapshot and exit\n"
                 "  --watch          print plain-text snapshots every --interval (like watch)\n"
@@ -99,6 +102,19 @@ namespace {
                 "\n"
                 "Exit status: 0 ok, 1 server unreachable, 2 usage error.\n",
                 VERSION);
+    }
+
+    // Read the bearer token from a file (first line, trailing whitespace
+    // stripped). The key then never appears in argv, which is visible to other
+    // local users via the process list.
+    bool read_api_key_file(const std::string& path, std::string& key, std::string& err) {
+        std::ifstream f(path);
+        if (!f) { err = "cannot open API key file: " + path; return false; }
+        if (!std::getline(f, key)) { err = "cannot read API key file: " + path; return false; }
+        while (!key.empty() && (key.back() == '\n' || key.back() == '\r' ||
+                                key.back() == ' ' || key.back() == '\t')) key.pop_back();
+        if (key.empty()) { err = "API key file is empty: " + path; return false; }
+        return true;
     }
 
     struct Options {
@@ -132,7 +148,17 @@ namespace {
                 if (a == "-h" || a == "--help") { usage(stdout); exit(0); }
                 if (a == "-V" || a == "--version") { printf("llama-stats %s\n", VERSION); exit(0); }
                 else if (a == "--url") { const char* v = need_value("--url"); if (!v) return false; o.url = v; url_from_cli = true; }
-                else if (a == "--api-key") { const char* v = need_value("--api-key"); if (!v) return false; o.api_key = v; }
+                else if (a == "--api-key") {
+                    // Refuse: argv is world-readable via the process list, so a
+                    // key passed here leaks to other local users.
+                    err = "--api-key is not accepted (it would be visible in the process list); "
+                          "use --api-key-file PATH or the LLAMA_STATS_API_KEY environment variable";
+                    return false;
+                }
+                else if (a == "--api-key-file") {
+                    const char* v = need_value("--api-key-file"); if (!v) return false;
+                    if (!read_api_key_file(v, o.api_key, err)) return false;
+                }
                 else if (a == "--interval") {
                     const char* v = need_value("--interval"); if (!v) return false;
                     o.interval = atof(v);

@@ -21,6 +21,15 @@ namespace {
     void on_int(int) { g_quit = 1; }
     void on_winch(int) { g_winsize = 1; }
 
+    void write_all(const std::string& s) {
+        size_t sent = 0;
+        while (sent < s.size()) {
+            ssize_t n = write(STDOUT_FILENO, s.data() + sent, s.size() - sent);
+            if (n <= 0) break;
+            sent += (size_t)n;
+        }
+    }
+
     // Restores the terminal on any exit path.
     struct TerminalGuard {
         termios saved;
@@ -32,14 +41,14 @@ namespace {
                 cfmakeraw(&raw);
                 tcsetattr(STDIN_FILENO, TCSANOW, &raw);
                 // Enter alternate screen, hide cursor.
-                write(STDOUT_FILENO, "\x1b[?1049h\x1b[?25l", 14);
+                write_all("\x1b[?1049h\x1b[?25l");
             }
         }
         ~TerminalGuard() {
             if (!ok) return;
             tcsetattr(STDIN_FILENO, TCSANOW, &saved);
             // Leave alternate screen, show cursor.
-            write(STDOUT_FILENO, "\x1b[?25h\x1b[?1049l", 14);
+            write_all("\x1b[?25h\x1b[?1049l");
         }
     };
 
@@ -50,15 +59,6 @@ namespace {
         if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_col > 0) {
             w = ws.ws_col;
             h = ws.ws_row;
-        }
-    }
-
-    void write_all(const std::string& s) {
-        size_t sent = 0;
-        while (sent < s.size()) {
-            ssize_t n = write(STDOUT_FILENO, s.data() + sent, s.size() - sent);
-            if (n <= 0) break;
-            sent += (size_t)n;
         }
     }
 

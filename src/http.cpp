@@ -449,7 +449,8 @@ HttpResult http_request(const std::string& url, const std::string& method,
                         const std::string& body,
                         const HttpHeaderList& extra_headers,
                         long timeout_sec,
-                        const HttpAbortFn& aborted) {
+                        const HttpAbortFn& aborted,
+                        size_t max_body_bytes) {
     HttpResult res;
     Url u;
     if (!parse_url(url, u)) {
@@ -470,7 +471,8 @@ HttpResult http_request(const std::string& url, const std::string& method,
     res.status = hi.status;
 
     bool no_body = (method == "HEAD") || hi.status == 204 || hi.status == 304;
-    read_body(fd, hi, no_body, buf, res.body, timeout_sec, aborted, res.error, kMaxBodyBytes);
+    size_t cap = (max_body_bytes > 0) ? max_body_bytes : kMaxBodyBytes;
+    read_body(fd, hi, no_body, buf, res.body, timeout_sec, aborted, res.error, cap);
     return res;
                         }
 
@@ -513,6 +515,13 @@ HttpResult http_request(const std::string& url, const std::string& method,
                                 return false;
                             }
 
+                            // A single SSE line (the unterminated tail of `dec`) is
+                            // capped: without a limit, a server that never sends a
+                            // newline would grow `dec` until the 30-minute stream
+                            // deadline, and every read would rescan the whole buffer
+                            // (quadratic time). 16 MB is far beyond any real event.
+                            constexpr size_t kMaxSseLine = 16u * 1024 * 1024;
+
                             std::string dec;        // decoded bytes (after chunk decoding)
                             size_t chunk_left = 0;
                             int cstate = 0;         // chunk_decode state (0=header, 1=data, 2=CRLF)
@@ -520,6 +529,12 @@ HttpResult http_request(const std::string& url, const std::string& method,
                             bool chunk_end = false; // terminating chunk seen
                             bool bad_chunk = false;
                             bool got_data = false;  // at least one "data:" line seen
+                            bool line_overflow = false; // a line exceeded kMaxSseLine
+                            // How far into `dec` has already been scanned without a
+                            // '\n'. The unterminated tail never changes except by
+                            // appending, so the next scan resumes here instead of
+                            // rescanning the whole buffer from the start.
+                            size_t scanned = 0;
 
                             // Hands complete "data:" lines in `dec` to on_event. With final_flush an
                             // unterminated last line is processed as well.
@@ -527,10 +542,18 @@ HttpResult http_request(const std::string& url, const std::string& method,
                                 if (final_flush && !dec.empty() && dec.back() != '\n') dec += '\n';
                                 size_t start = 0;
                                 while (!done) {
-                                    size_t e = dec.find('\n', start);
-                                    if (e == std::string::npos) break;
+                                    size_t e = dec.find('\n', scanned);
+                                    if (e == std::string::npos) {
+                                        scanned = dec.size(); // remember: nothing left to scan
+                                        break;
+                                    }
+                                    if (e - start > kMaxSseLine) {
+                                        line_overflow = true;
+                                        break;
+                                    }
                                     std::string line = dec.substr(start, e - start);
                                     start = e + 1;
+                                    scanned = start;
                                     if (!line.empty() && line.back() == '\r') line.pop_back();
                                     if (line.compare(0, 5, "data:") != 0) continue;
                                     got_data = true;
@@ -543,6 +566,7 @@ HttpResult http_request(const std::string& url, const std::string& method,
                                     on_event(payload);
                                 }
                                 dec.erase(0, start);
+                                scanned = (scanned >= start) ? scanned - start : 0;
                             };
 
                             // chunk-decode buf (incl. leftovers from the header phase), then parse lines
@@ -567,7 +591,15 @@ HttpResult http_request(const std::string& url, const std::string& method,
                                     err = "Invalid chunked encoding";
                                     return false;
                                 }
+                                if (line_overflow) {
+                                    err = "SSE line too large";
+                                    return false;
+                                }
                                 if (done) return true;
+                                if (dec.size() > kMaxSseLine) {
+                                    err = "SSE line too large";
+                                    return false;
+                                }
                                 if (chunk_end) {
                                     if (!got_data) {
                                         err = "Empty response (no SSE data)";
@@ -581,6 +613,10 @@ HttpResult http_request(const std::string& url, const std::string& method,
                                     // close-delimited response: an orderly close is the end of the stream
                                     pump();
                                     parse_lines(true);
+                                    if (line_overflow) {
+                                        err = "SSE line too large";
+                                        return false;
+                                    }
                                     if (done || got_data) return true;
                                     err = "Empty response (no SSE data)";
                                     return false;

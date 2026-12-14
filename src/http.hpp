@@ -25,6 +25,12 @@ struct HttpResult {
 
 using HttpAbortFn = std::function<bool()>;
 
+// Sensible cap for the small JSON responses the status endpoints (/props,
+// /slots, /metrics, /tools, ...) return. Pass it as http_request's
+// max_body_bytes so a hostile or buggy server cannot make us buffer hundreds
+// of MB (which the JSON parser would then amplify by >100x).
+inline constexpr size_t kHttpJsonBodyCap = 4u * 1024 * 1024; // 4 MB
+
 // Overrides for the internal timeouts (from the environment at startup, and
 // changeable at runtime via the /set command). Values <= 0 are ignored.
 // Defaults: connect 30 s, SSE stream deadline 1800 s (30 min).
@@ -36,11 +42,18 @@ long http_sse_deadline();
 // Synchronous request. timeout_sec applies to connect and to every wait for
 // data (idle timeout). If `aborted` returns true the request is cancelled
 // (error = "aborted").
+//
+// max_body_bytes caps how much of the response body is read; a larger body
+// fails with "Response too large". 0 (the default) means the library-wide
+// maximum (256 MB). Callers that only expect small JSON (status endpoints)
+// should pass a small cap so a hostile or buggy server cannot make us buffer
+// hundreds of MB.
 HttpResult http_request(const std::string& url, const std::string& method,
                         const std::string& body,
                         const HttpHeaderList& extra_headers = {},
                         long timeout_sec = 60,
-                        const HttpAbortFn& aborted = nullptr);
+                        const HttpAbortFn& aborted = nullptr,
+                        size_t max_body_bytes = 0);
 
 // SSE streaming (POST). on_event is called for every "data:" payload.
 // aborted() is polled regularly; if it returns true, streaming stops.

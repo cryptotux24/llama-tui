@@ -12,6 +12,7 @@
 #include <cctype>
 #include <stdexcept>
 #include <cmath>
+#include <limits>
 
 namespace mj {
 
@@ -88,6 +89,40 @@ namespace mj {
     inline Value mkStr(std::string v) { return Value::mkStr(std::move(v)); }
     inline Value mkArr() { return Value::mkArr(); }
     inline Value mkObj() { return Value::mkObj(); }
+
+    // ---------------------------------------------------------------- numeric casts
+    //
+    // Server-supplied JSON numbers arrive as double. Casting a double that is
+    // outside the target type's range (or NaN) to an integer is undefined
+    // behaviour and yields garbage on common CPUs. These helpers clamp first,
+    // so an absurd value (e.g. 1e30 for a slot count) saturates instead of
+    // wrapping to a wrong/negative number.
+
+    // Clamp a double into the long long range and cast. NaN -> 0.
+    inline long long clamp_ll(double v) {
+        if (std::isnan(v)) return 0;
+        // 2^63 is exactly representable as a double; anything >= it (or < -2^63)
+        // is outside the long long range and saturates.
+        if (v >= 9223372036854775808.0) return std::numeric_limits<long long>::max();
+        if (v < -9223372036854775808.0) return std::numeric_limits<long long>::min();
+        return (long long)v; // v in [-2^63, 2^63): truncation stays in range
+    }
+
+    // Clamp a double into the long range and cast.
+    inline long clamp_l(double v) {
+        long long x = clamp_ll(v);
+        if (x > std::numeric_limits<long>::max()) return std::numeric_limits<long>::max();
+        if (x < std::numeric_limits<long>::min()) return std::numeric_limits<long>::min();
+        return (long)x;
+    }
+
+    // Clamp a double into the int range and cast.
+    inline int clamp_i(double v) {
+        long long x = clamp_ll(v);
+        if (x > std::numeric_limits<int>::max()) return std::numeric_limits<int>::max();
+        if (x < std::numeric_limits<int>::min()) return std::numeric_limits<int>::min();
+        return (int)x;
+    }
 
     // ---------------------------------------------------------------- UTF-8
 
@@ -245,10 +280,17 @@ namespace mj {
 
     struct Parser {
         static constexpr int kMaxDepth = 200; // protects the stack from deeply nested input
+        // Cap on the total number of parsed values (array elements and object
+        // fields). Without it a few-MB body of e.g. "[0,0,0,...]" would build
+        // millions of Value nodes and amplify memory by >100x (each node costs
+        // ~100 bytes plus vector growth). Legitimate /props, /slots, /tools and
+        // chat responses stay far below this; a hostile one is rejected.
+        static constexpr size_t kMaxNodes = 1u << 17; // 131072
 
         const std::string& s;
         size_t i = 0;
         int depth = 0;
+        size_t nodes = 0;
 
         explicit Parser(const std::string& src) : s(src) {}
 
@@ -277,6 +319,7 @@ namespace mj {
         Value parse_value() {
             ws();
             if (i >= s.size()) throw ParseError("unexpected end of JSON");
+            if (++nodes > kMaxNodes) throw ParseError("too many nodes");
             char c = s[i];
             if (c == '{') return parse_object();
             if (c == '[') return parse_array();
