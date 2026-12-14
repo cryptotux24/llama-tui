@@ -50,9 +50,10 @@ The project builds **two standalone static binaries** that share the same
 - **Prompt queue** (`/run`): queue several prompts at once (`/run <prompt>`
   per prompt). Each queued prompt runs as its own chat turn with a fresh
   context - the history is reset between prompts (a leading system message
-  is kept) - so long agentic runs do not pollute each other. `/queue` lists
-  the waiting prompts, `/queue rm <n>` removes one, `CTRL+C` kills the whole
-  queue and `/clear` clears history, queue and screen.
+  is kept) - so long agentic runs do not pollute each other. A multi-line
+  paste queues one prompt per line (a leading `/run ` is optional on each
+  line). `/queue` lists the waiting prompts, `/queue rm <n>` removes one,
+  `CTRL+C` kills the whole queue and `/clear` clears history, queue and screen.
 - **Performance display**:
   - `/props`: model path, build info, slots, `n_ctx`.
   - Throughput stats come exclusively from the OpenAI stream (`usage` and
@@ -68,11 +69,22 @@ make dynamic    # dynamically linked (for development only)
 
 Requires only `g++` (C++17) and `make`. No other packages.
 
-The default build is **statically linked** (`-static -no-pie`): the binary has
+The default build is **statically linked** (`-static-pie`): the binary has
 no runtime dependencies and therefore runs on any Linux distribution – not just
 Alpine/musl. It is built against musl, which has no NSS modules, so
 `getaddrinfo()` works even in a static binary (a known pitfall of statically
-linked glibc binaries does not apply here).
+linked glibc binaries does not apply here). `-static-pie` keeps the binary
+position-independent, so the kernel can still apply ASLR (a plain
+`-static -no-pie` ELF is loaded at a fixed address). If your toolchain lacks
+static-PIE support, fall back to the classic non-ASLR static ELF:
+
+```sh
+make STATIC_FLAGS="-static -no-pie"
+```
+
+Build hardening is **always on**, on top of whatever flags you pass:
+`-fstack-protector-strong`, `-D_FORTIFY_SOURCE=2` and full RELRO
+(`-Wl,-z,relro,-z,now`).
 
 ## Run
 
@@ -113,7 +125,7 @@ llama-server -m model.gguf --jinja --tools all
 | `CTRL+D`             | exit the app (when the input line is empty)   |
 | `/quit`              | exit the app                                  |
 | `←` / `→`            | move cursor in the input line                 |
-| `↑` / `↓`            | previous/next input (history)                 |
+| `↑` / `↓`            | previous/next input (history; `/commands` join it too, except `/set API_KEY=...`) |
 | `HOME` / `END`, `CTRL+A` / `CTRL+E` | cursor to start/end of input |
 | `CTRL+K` / `CTRL+U` / `CTRL+W` | delete to end / clear line / delete word |
 | `DEL`                | delete codepoint at cursor                    |
@@ -125,8 +137,10 @@ llama-server -m model.gguf --jinja --tools all
 | `/props`             | show server properties                        |
 | `/connect`           | (re)connect to the llama.cpp server           |
 | `/connect <url>`     | (re)connect to a different server, e.g. `/connect http://host:8080` (a bare `host:port` gets `http://` prepended) |
-| `/run <prompt>`      | queue a prompt; each queued prompt runs as its own chat turn with a fresh context |
+| `/run <prompt>`      | queue a prompt; each queued prompt runs as its own chat turn with a fresh context (multi-line paste queues one prompt per line) |
 | `/queue`             | list the queued prompts (`/queue rm <n>` removes one) |
+| `/set`               | list the current settings                     |
+| `/set NAME=value`    | change a setting at runtime: `URL`, `API_KEY`, `HTTP_TIMEOUT`, `TOOL_TIMEOUT`, `MAX_TOOL_ROUNDS`, `CONNECT_TIMEOUT`, `SSE_TIMEOUT`, `SCROLLBACK` (case-insensitive, optional `LLAMA_TUI_` prefix; `URL` reconnects, `/set API_KEY=` stays out of the input history) |
 | `/clear`             | delete chat history, `/run` queue and screen  |
 | `/quit` `/q` `/exit` | exit the app                                  |
 
@@ -252,7 +266,7 @@ Modes – the Unix part:
 
 ```sh
 llama-stats --json | jq '.derived.live_tps'          # current generation rate
-llama-stats --json | jq '.uptime'                    # tool + server-reported uptime
+llama-stats --json | jq '.uptime'                    # exact tool uptime (uptime.tool_sec)
 llama-stats --plain | grep throughput                # one-liner check
 watch -n 2 llama-stats --plain --no-color            # classic watch loop
 ```
@@ -273,6 +287,7 @@ src/json.hpp      minimal JSON parser/serializer (header-only) - shared
 src/http.hpp      HTTP/1.1 client over sockets (incl. chunked + SSE) - shared
 src/http.cpp
 src/main.cpp      llama-tui: TUI (rendering, input, chat/tool logic)
+src/sanitize.hpp  terminal-escape sanitiser - shared by both binaries
 src/stats_main.cpp llama-stats: dashboard entry point
 src/prom.cpp/hpp  Prometheus text-format parser (llama-stats)
 src/stats.cpp/hpp server/slot state collection (llama-stats)
@@ -288,6 +303,11 @@ binaries.
 
 - Only `http://` is supported (no TLS). For HTTPS, put a local reverse proxy
   (e.g. caddy/nginx) in front.
+- Secrets stay out of argv and the input history: `llama-stats` takes the API
+  key from `--api-key-file` or `LLAMA_STATS_API_KEY` (never `--api-key` on the
+  command line), and `/set API_KEY=...` is kept out of the input history so
+  the up arrow cannot reveal it. Server output is sanitised (control/escape
+  sequences stripped) identically in both binaries (`src/sanitize.hpp`).
 - The `/tools` endpoint format follows the internal server documentation
   (`tools/server/README-dev.md` in the llama.cpp repo); this endpoint is
   unstable and may change.
