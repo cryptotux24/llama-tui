@@ -5,6 +5,9 @@
 //   chat request in OpenAI format (definition is already OAI-compatible).
 // - Tool calls are executed via POST /tools (format see
 //   tools/server/README-dev.md in the llama.cpp repo).
+// - Skills: the client extends the server's skills_list result with the
+//   Claude-compatible skills found in .claude/skills under the CWD, and
+//   answers skills_read from the CWD first (server only as fallback).
 // - Performance data: counters and timings from the OpenAI stream itself
 //   (usage + timings chunks, requested via stream_options include_usage)
 //   + /props. No /metrics dependency.
@@ -22,6 +25,7 @@
 #include "json.hpp"
 #include "http.hpp"
 #include "sanitize.hpp"
+#include "skills.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -921,33 +925,79 @@ static std::string tool_count_label(size_t n) {
     return std::to_string(n) + (n == 1 ? " tool" : " tools");
 }
 
+// The skills tools, with or without the "skills_" server prefix: some MCP
+// servers name them "skills_list"/"skills_read", others just "list"/"read"
+// (the prefix is then already carried by the server name).
+static bool is_skills_list_tool(const std::string& tool) {
+    return tool == "skills_list" || tool == "list";
+}
+static bool is_skills_read_tool(const std::string& tool) {
+    return tool == "skills_read" || tool == "read";
+}
+
+// Execute a tool and return its result text. Skills are handled client-side
+// (shared by the chat worker's tool loop and the interactive /tools path):
+// the read tool is answered from .claude/skills in the CWD first and only
+// falls back to the server when the skill is not present locally;
+// the list tool is extended with the local skills after the server call.
+// Everything else is a plain POST /tools.
+static std::string call_tool(const std::string& url, const std::string& tool,
+                             const mj::Value& params) {
+    std::string result;
+    bool local_hit = false;
+    if (is_skills_read_tool(tool) && params.is_object()) {
+        for (const char* key : {"name", "skill", "skill_name"}) {
+            const mj::Value* v = params.find(key);
+            if (v && v->is_string() && local_skills::valid_name(v->str)) {
+                std::string content = local_skills::read_skill(v->str);
+                if (!content.empty()) {
+                    result = content;
+                    local_hit = true;
+                }
+                break;
+            }
+        }
+    }
+    if (!local_hit) {
+        mj::Value body = mj::mkObj();
+        body["tool"] = mj::mkStr(tool);
+        body["params"] = params;
+        HttpResult r = http_request(url + "/tools", "POST", mj::dump(body),
+                                    auth_headers(), g_tool_timeout, is_aborted, kHttpJsonBodyCap);
+        if (r.ok()) {
+            bool have_plain = false;
+            try {
+                mj::Value rv = mj::parse(r.body);
+                const mj::Value* pt = rv.find("plain_text_response");
+                if (pt && pt->is_string()) {
+                    result = pt->str;
+                    have_plain = true;
+                }
+            } catch (...) {}
+            if (!have_plain) result = r.body;
+        } else {
+            result = "Tool call failed: HTTP " + std::to_string(r.status) +
+                     (r.error.empty() ? "" : " " + r.error) +
+                     (r.body.empty() ? "" : " - " + r.body);
+        }
+    }
+    if (is_skills_list_tool(tool)) {
+        std::string local = local_skills::list_section();
+        if (!local.empty()) {
+            if (!result.empty()) result += "\n\n";
+            result += local;
+        }
+    }
+    return result;
+}
+
 // Execute a tool directly (from /tools <server> <tool>) on the aux thread:
-// POST /tools and show the result like a tool-call result.
+// same client-side skill handling as the chat worker, result shown like a
+// tool-call result.
 static void exec_manual_tool(const std::string& server, const std::string& tool,
                              const mj::Value& params) {
     push_line("Tool call: " + server + "." + tool + " " + mj::dump(params), 33, true);
-    mj::Value body = mj::mkObj();
-    body["tool"] = mj::mkStr(tool);
-    body["params"] = params;
-    HttpResult r = http_request(get_url() + "/tools", "POST", mj::dump(body),
-                                auth_headers(), g_tool_timeout, is_aborted, kHttpJsonBodyCap);
-    std::string result;
-    if (r.ok()) {
-        bool have_plain = false;
-        try {
-            mj::Value rv = mj::parse(r.body);
-            const mj::Value* pt = rv.find("plain_text_response");
-            if (pt && pt->is_string()) {
-                result = pt->str;
-                have_plain = true;
-            }
-        } catch (...) {}
-        if (!have_plain) result = r.body;
-    } else {
-        result = "Tool call failed: HTTP " + std::to_string(r.status) +
-                 (r.error.empty() ? "" : " " + r.error) +
-                 (r.body.empty() ? "" : " - " + r.body);
-    }
+    std::string result = call_tool(get_url(), tool, params);
     if (result.size() > 4000) {
         result = utf8_truncate(result, 4000) + " ... (truncated)";
     }
@@ -1093,12 +1143,18 @@ static void job_tools(const std::string& server, const std::string& tool) {
         }
 
         // Level 3: call the tool directly. Find it in the server's tools.
+        // The MCP server grouping already conveys the server, so the
+        // "<server>_" prefix in the tool name is redundant: accept both the
+        // full ID ("lightpanda_goto") and the bare name behind the prefix
+        // ("goto") - for every tool, not just skills.
         const mj::Value* entry = nullptr;
-        for (const mj::Value* e : *group) {
+        const std::string prefix = server + "_";
+        for (const auto& e : *group) {
             std::string name = e->find("tool") ? e->find("tool")->as_string() : std::string();
-            // Accept the tool's full ID ("lightpanda_goto") as well as the bare
-            // name behind the server prefix ("goto").
-            if (name == tool || name == server + "_" + tool) { entry = e; break; }
+            if (name == tool ||
+                (name.size() > prefix.size() &&
+                 name.compare(0, prefix.size(), prefix) == 0 &&
+                 name.substr(prefix.size()) == tool)) { entry = e; break; }
         }
         if (!entry) {
             push_line("Unknown tool: " + server + "." + tool, 31);
@@ -1575,27 +1631,9 @@ static void run_chat_turn() {
                 result = "Error: invalid tool arguments (" + perr +
                 "). Call the tool again with a valid JSON object.";
             } else {
-                mj::Value body = mj::mkObj();
-                body["tool"] = mj::mkStr(tc.name);
-                body["params"] = params;
-                HttpResult r = http_request(url + "/tools", "POST", mj::dump(body),
-                                            auth_headers(), g_tool_timeout, is_aborted, kHttpJsonBodyCap);
-                if (r.ok()) {
-                    bool have_plain = false;
-                    try {
-                        mj::Value rv = mj::parse(r.body);
-                        const mj::Value* pt = rv.find("plain_text_response");
-                        if (pt && pt->is_string()) {
-                            result = pt->str;
-                            have_plain = true;
-                        }
-                    } catch (...) {}
-                    if (!have_plain) result = r.body;
-                } else {
-                    result = "Tool call failed: HTTP " + std::to_string(r.status) +
-                    (r.error.empty() ? "" : " " + r.error) +
-                    (r.body.empty() ? "" : " - " + r.body);
-                }
+                // Skills (skills_list/skills_read) are handled client-side
+                // inside call_tool; everything else is a plain POST /tools.
+                result = call_tool(url, tc.name, params);
             }
             if (result.size() > 4000) {
                 result = utf8_truncate(result, 4000) + " ... (truncated)";

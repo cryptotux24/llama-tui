@@ -158,7 +158,8 @@ class TuiApp:
                  env: Optional[Dict[str, str]] = None,
                  cols: int = 100, rows: int = 30,
                  args: Optional[List[str]] = None,
-                 quit_seq: Union[str, bytes] = "/quit\n"):
+                 quit_seq: Union[str, bytes] = "/quit\n",
+                 cwd: Optional[str] = None):
         self.cols, self.rows = cols, rows
         self._quit_seq = quit_seq
         self._chunks: List[str] = []
@@ -177,6 +178,8 @@ class TuiApp:
             if url is not None:
                 child_env["LLAMA_TUI_URL"] = url
             child_env.update(env or {})
+            if cwd is not None:
+                os.chdir(cwd)
             try:
                 os.execve(binary, argv, child_env)
             except OSError as e:  # pragma: no cover - child-side failure

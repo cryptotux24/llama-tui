@@ -23,6 +23,13 @@ The project builds **two standalone static binaries** that share the same
   via `POST /tools` (`{"tool": ..., "params": {...}}`) and returns the result
   as a `role: "tool"` message. The conversation then continues automatically
   (up to `LLAMA_TUI_MAX_TOOL_ROUNDS` rounds, default 300).
+- **Client-side skills**: Claude-compatible skills (`.claude/skills/<name>/SKILL.md`
+  with YAML frontmatter) in the current working directory are merged into the
+  server's skills list result, and the read tool is answered from disk first –
+  the server is only asked when the skill is not present locally. This applies
+  both to tool calls made by the model and to the interactive `/tools <server>
+  <tool>` path. Tool names may carry or omit the MCP server prefix (`skills_list`
+  vs `list`) – the grouping already conveys the server, so both work.
 - **Activity indicator**: while the LLM is working, the bottom stats line
   shows an animated spinner ("⠋ working") next to the performance stats –
   also while waiting for the first token.
@@ -218,6 +225,7 @@ LLAMA_LIVE_URL=http://myhost:8080 make test
 | `suites/tui/tui_tools_format_test.py` | `/tools` output: descriptions cut to 2 lines, ellipsised, no dangling dash |
 | `suites/tui/tui_tools_call_test.py` | `/tools` grouping (servers → tools) and direct tool calls with parameter prompts |
 | `suites/tui/tui_tools_legacy_test.py` | `/tools` on older llama.cpp builds without the `mcp_server` field (servers derived from `<server>_<tool>` names) |
+| `suites/tui/tui_skills_test.py` | client-side skills: `.claude/skills` merge into list result, read from disk first, server fallback |
 | `suites/tui/tui_idle_silence_test.py` | idle rewrites no screen rows (selection-safe); busy streams do |
 | `suites/tui/tui_set_test.py`        | `/set NAME=value`: confirmation, listing, prefix/case tolerance, validation |
 | `suites/tui/tui_queue_test.py`      | `/run` prompt queue: fresh contexts, `/queue`, `/queue rm`, CTRL+C, `/clear` |
@@ -297,6 +305,7 @@ src/http.hpp      HTTP/1.1 client over sockets (incl. chunked + SSE) - shared
 src/http.cpp
 src/main.cpp      llama-tui: TUI (rendering, input, chat/tool logic)
 src/sanitize.hpp  terminal-escape sanitiser - shared by both binaries
+src/skills.hpp    Claude-compatible skills: .claude/skills scan + frontmatter parse
 src/stats_main.cpp llama-stats: dashboard entry point
 src/prom.cpp/hpp  Prometheus text-format parser (llama-stats)
 src/stats.cpp/hpp server/slot state collection (llama-stats)
