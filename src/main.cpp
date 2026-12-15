@@ -420,6 +420,76 @@ static void add_line(const std::string& text, int fg = 37, bool bold = false) {
     }
 }
 
+// ---------------------------------------------------------------- context files
+
+// CLAUDE.md and AGENTS.md in the working directory are loaded at startup and
+// injected as a leading system message (like Claude Code does with CLAUDE.md).
+// LLAMA_TUI_CONTEXT_FILE overrides the lookup with a single file - e.g.
+// /dev/null to disable the feature. Missing or empty files are skipped
+// silently; each file is capped at kMaxContextBytes.
+static const size_t kMaxContextBytes = 64 * 1024;
+static std::string g_context_text; // combined system-message content ("" = none)
+
+static bool read_text_file(const std::string& path, std::string& out) {
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) return false;
+    char buf[8192];
+    size_t n;
+    while ((n = std::fread(buf, 1, sizeof(buf), f)) > 0) out.append(buf, n);
+    std::fclose(f);
+    return true;
+}
+
+static std::string fmt_size(size_t bytes) {
+    char buf[32];
+    if (bytes < 1024) snprintf(buf, sizeof(buf), "%zu B", bytes);
+    else if (bytes < 1024 * 1024) snprintf(buf, sizeof(buf), "%.1f KB", bytes / 1024.0);
+    else snprintf(buf, sizeof(buf), "%.1f MB", bytes / (1024.0 * 1024.0));
+    return buf;
+}
+
+static mj::Value make_system(const std::string& text) {
+    mj::Value sys = mj::mkObj();
+    sys["role"] = mj::mkStr("system");
+    sys["content"] = mj::mkStr(text);
+    return sys;
+}
+
+// Reads the context files, shows one local line per loaded file (never sent
+// to the model) and prepends the combined content as a single system message
+// (one message, so context trimming keeps it: it only preserves g_messages[0]
+// when that is a system message). /clear re-inserts it from g_context_text.
+static void load_context_files() {
+    std::vector<std::string> files;
+    if (const char* cf = std::getenv("LLAMA_TUI_CONTEXT_FILE")) {
+        files.push_back(cf);
+    } else {
+        files = {"CLAUDE.md", "AGENTS.md"};
+    }
+    char cwd[4096];
+    if (!getcwd(cwd, sizeof(cwd))) cwd[0] = '\0';
+    std::string combined;
+    for (const std::string& name : files) {
+        std::string text;
+        if (!read_text_file(name, text)) continue;
+        if (text.find_first_not_of(" \t\r\n") == std::string::npos) continue; // empty
+        std::string shown = fmt_size(text.size());
+        if (text.size() > kMaxContextBytes) {
+            text.resize(kMaxContextBytes);
+            text += "\n[... truncated ...]";
+            shown += " truncated";
+        }
+        if (!combined.empty()) combined += "\n\n";
+        combined += "# " + name + "\n\n" + text;
+        std::string path = (name[0] == '/') ? name : (std::string(cwd) + "/" + name);
+        add_line("Loaded " + name + " (" + shown + ") from " + path, 90);
+    }
+    if (combined.empty()) return;
+    g_context_text = combined;
+    std::lock_guard<std::mutex> l(g_msg_mtx);
+    g_messages.insert(g_messages.begin(), make_system(g_context_text));
+}
+
 // Interactive tool-call prompt (/tools <server> <tool>): the UI thread asks
 // for one value per tool parameter, then executes the tool via POST /tools.
 // Only touched by the UI thread (apply_event / submit / handle_keys); an aux
@@ -1834,6 +1904,8 @@ static void run_command(const std::string& cmd) {
         {
             std::lock_guard<std::mutex> l(g_msg_mtx);
             g_messages.clear();
+            // keep the project context (CLAUDE.md/AGENTS.md) across /clear
+            if (!g_context_text.empty()) g_messages.push_back(make_system(g_context_text));
         }
         g_input.clear();
         g_input_pos = 0;
@@ -2459,6 +2531,8 @@ static void print_usage() {
         "  LLAMA_TUI_CONNECT_TIMEOUT= TCP connect timeout in s (default 30)\n"
         "  LLAMA_TUI_SSE_TIMEOUT=     chat stream deadline in s (default 1800)\n"
         "  LLAMA_TUI_SCROLLBACK=      max chat lines kept (default 50000, 0=unlimited)\n"
+        "  LLAMA_TUI_CONTEXT_FILE=    load this file as project context instead of\n"
+        "                             CLAUDE.md + AGENTS.md (/dev/null disables it)\n"
         "\n"
         "  All of these can be changed while running with /set NAME=value\n"
         "  (NAME without the LLAMA_TUI_ prefix), e.g. /set MAX_TOOL_ROUNDS=1000\n"
@@ -2565,6 +2639,9 @@ int main(int argc, char** argv) {
     } else {
         g_wake_pipe[0] = g_wake_pipe[1] = -1; // fall back to polling only
     }
+
+    // load project context (CLAUDE.md / AGENTS.md) before the first turn
+    load_context_files();
 
     // connect in the background so the UI is usable (and shows progress) right away
     add_line("Connecting to " + g_url + " ...", 90);

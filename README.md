@@ -47,6 +47,14 @@ The project builds **two standalone static binaries** that share the same
 - **Long agentic sessions**: when the context window is exceeded (the last
   request used > 80% of `n_ctx`), old messages are dropped automatically
   (system prompt and recent messages are kept) so sessions can run for hours.
+- **Project context** (`CLAUDE.md` / `AGENTS.md`): at startup both files are
+  read from the working directory (if present) and injected as a leading
+  system message – like Claude Code does with its `CLAUDE.md`. Each loaded
+  file is announced with a local line (`Loaded CLAUDE.md (3.2 KB) from …`)
+  that is never sent to the model. The context survives context trimming,
+  `/run` fresh contexts and `/clear`. `LLAMA_TUI_CONTEXT_FILE` overrides the
+  lookup with a single file (`/dev/null` disables the feature); files are
+  capped at 64 KB each.
 - **Prompt queue** (`/run`): queue several prompts at once (`/run <prompt>`
   per prompt). Each queued prompt runs as its own chat turn with a fresh
   context - the history is reset between prompts (a leading system message
@@ -108,6 +116,7 @@ LLAMA_TUI_API_KEY=*** ./llama-tui      # if llama-server runs with an API key
 | `LLAMA_TUI_CONNECT_TIMEOUT` | `30`    | TCP connect timeout in s               |
 | `LLAMA_TUI_SSE_TIMEOUT`     | `1800`  | overall deadline of one chat stream in s |
 | `LLAMA_TUI_SCROLLBACK`      | `50000` | max chat lines kept in the scrollback (`0` = unlimited) |
+| `LLAMA_TUI_CONTEXT_FILE`    | –       | load this file as project context instead of `CLAUDE.md` + `AGENTS.md` (`/dev/null` disables it) |
 
 The server must be started with `--jinja` (for tool calls) and optionally
 `--tools all`, e.g.:

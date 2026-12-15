@@ -37,6 +37,7 @@ TUI_SUITES = [
     "suites/tui/tui_idle_silence_test.py",
     "suites/tui/tui_set_test.py",
     "suites/tui/tui_queue_test.py",
+    "suites/tui/tui_context_test.py",
 ]
 STATS_SUITES = [
     "suites/stats/smoke_test.py",
