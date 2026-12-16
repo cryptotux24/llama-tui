@@ -4,3 +4,6 @@ llama-stats
 llama-stats-dynamic
 *.o
 __pycache__/
+
+# runtime artifact of /save (chats exported from the working directory)
+chats/

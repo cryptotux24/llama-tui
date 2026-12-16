@@ -29,6 +29,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <clocale>
 #include <csignal>
@@ -36,6 +37,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <deque>
 #include <fcntl.h>
 #include <functional>
@@ -47,6 +49,7 @@
 #include <vector>
 
 #include <sys/ioctl.h>
+#include <sys/stat.h>
 #include <termios.h>
 #include <unistd.h>
 #include <wchar.h>
@@ -1789,6 +1792,7 @@ static const HelpEntry kHelpCommands[] = {
     {"/set",      "override a setting at runtime: /set MAX_TOOL_ROUNDS=123"},
     {"/run",      "queue a prompt: /run <prompt> (each runs in a fresh chat); a multi-line paste queues one prompt per line"},
     {"/queue",    "list queued prompts; /queue rm <n> removes one"},
+    {"/save",     "save the chat to chats/<date>/ (/save X: last X messages, /save X code: last X code blocks)"},
     {"/clear",    "delete chat history, queue and screen"},
     {"/quit",     "exit the app"},
     {"//text",    "send a message that starts with a slash (\"/text\")"},
@@ -1906,6 +1910,203 @@ static void handle_set(const std::string& arg) {
              ((name == "SCROLLBACK" && n == 0) ? " (unlimited)" : ""), 32);
 }
 
+// ---------------------------------------------------------------- save
+
+// /save exports the chat to chats/<date>/ in the working directory:
+//   /save          the whole conversation
+//   /save X        the last X messages
+//   /save X code   the last X code blocks found in the conversation
+// Messages are written as markdown (role headers, tool calls and tool
+// results included); code blocks are extracted from fenced ``` regions.
+// Saving is synchronous: it is local file I/O on a small snapshot of the
+// history, no connection needed.
+
+// Collect the fenced code blocks (``` ... ```) of a markdown text. `langs`
+// and `codes` receive the language tag (possibly empty) and the block body,
+// in order of appearance; an unterminated block at the end is ignored.
+static void collect_code_blocks(const std::string& text,
+                                std::vector<std::string>& langs,
+                                std::vector<std::string>& codes) {
+    bool in = false;
+    std::string lang, cur;
+    size_t pos = 0;
+    while (pos <= text.size()) {
+        size_t nl = text.find('\n', pos);
+        std::string line = (nl == std::string::npos) ? text.substr(pos)
+                                                     : text.substr(pos, nl - pos);
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        std::string core = trim_ws(line);
+        if (core.compare(0, 3, "```") == 0) {
+            if (!in) {
+                in = true;
+                lang = trim_ws(core.substr(3));
+                cur.clear();
+            } else {
+                langs.push_back(lang);
+                codes.push_back(cur);
+                in = false;
+            }
+        } else if (in) {
+            cur += line;
+            cur += '\n';
+        }
+        if (nl == std::string::npos) break;
+        pos = nl + 1;
+    }
+}
+
+// One history message as markdown: a role header, the content, the tool
+// calls (if any) and, for tool results, the call id. The reasoning content
+// is not exported - it is internal scratch space, not part of the chat.
+static std::string message_to_md(const mj::Value& m) {
+    const mj::Value* r = m.find("role");
+    std::string role = (r && r->is_string()) ? r->str : std::string("unknown");
+    std::string out = "## " + role + "\n\n";
+    if (const mj::Value* c = m.find("content")) {
+        if (c->is_string()) out += c->str;
+        out += "\n";
+    }
+    if (const mj::Value* tc = m.find("tool_calls")) {
+        if (tc->is_array()) {
+            for (const mj::Value& e : tc->arr) {
+                std::string name, args;
+                if (const mj::Value* fn = e.find("function")) {
+                    if (const mj::Value* nm = fn->find("name")) {
+                        if (nm->is_string()) name = nm->str;
+                    }
+                    if (const mj::Value* ar = fn->find("arguments")) {
+                        if (ar->is_string()) args = ar->str;
+                    }
+                }
+                out += "**tool call:** " + name + " " + args + "\n";
+            }
+        }
+    }
+    if (role == "tool") {
+        if (const mj::Value* id = m.find("tool_call_id")) {
+            if (id->is_string()) out += "(tool_call_id: " + id->str + ")\n";
+        }
+    }
+    return out;
+}
+
+static void handle_save(const std::string& arg) {
+    // ---- parse the argument: [X] [code], in any order, at most one of each
+    long want = 0; // 0 = everything
+    bool code_mode = false;
+    std::string rest = trim_ws(arg);
+    while (!rest.empty()) {
+        size_t sp = rest.find(' ');
+        std::string tok = (sp == std::string::npos) ? rest : trim_ws(rest.substr(0, sp));
+        rest = (sp == std::string::npos) ? std::string() : trim_ws(rest.substr(sp + 1));
+        if (tok == "code") {
+            if (code_mode) { add_line("Usage: /save [X [code]]", 31); return; }
+            code_mode = true;
+            continue;
+        }
+        long n = 0;
+        if (!parse_set_long(tok, n) || n < 1) {
+            add_line("Usage: /save | /save X | /save X code  (X >= 1)", 31);
+            return;
+        }
+        if (want != 0) { add_line("Usage: /save [X [code]]", 31); return; }
+        want = n;
+    }
+
+    // ---- snapshot the conversation (a leading system message is not part
+    // of the chat itself and is not saved)
+    std::vector<mj::Value> conv;
+    {
+        std::lock_guard<std::mutex> l(g_msg_mtx);
+        size_t start = 0;
+        if (!g_messages.empty()) {
+            const mj::Value* r = g_messages[0].find("role");
+            if (r && r->is_string() && r->str == "system") start = 1;
+        }
+        conv.assign(g_messages.begin() + (long)start, g_messages.end());
+    }
+    if (conv.empty()) {
+        add_line("Nothing to save - the chat history is empty.", 31);
+        return;
+    }
+
+    // ---- chats/<date>/ in the working directory (one folder per chat day)
+    time_t now = time(nullptr);
+    struct tm tmv;
+    localtime_r(&now, &tmv);
+    char datebuf[32], timebuf[32];
+    strftime(datebuf, sizeof(datebuf), "%Y-%m-%d", &tmv);
+    strftime(timebuf, sizeof(timebuf), "%H-%M-%S", &tmv);
+    // chats/ (once) and chats/<date>/ (one folder per chat day)
+    std::string dir = "chats/" + std::string(datebuf);
+    const std::string dirs[2] = {"chats", dir};
+    for (const std::string& d : dirs) {
+        if (mkdir(d.c_str(), 0755) != 0 && errno != EEXIST) {
+            add_line(std::string("Cannot create ") + d + ": " + std::strerror(errno), 31);
+            return;
+        }
+    }
+
+    if (code_mode) {
+        // collect the code blocks of every message (with their roles)
+        std::vector<std::string> langs, codes, roles;
+        for (const mj::Value& m : conv) {
+            const mj::Value* c = m.find("content");
+            if (!c || !c->is_string()) continue;
+            size_t before = codes.size();
+            collect_code_blocks(c->str, langs, codes);
+            const mj::Value* r = m.find("role");
+            std::string role = (r && r->is_string()) ? r->str : std::string("unknown");
+            // one role entry per block found in this message
+            for (size_t k = before; k < codes.size(); k++) roles.push_back(role);
+        }
+        if (codes.empty()) {
+            add_line("No code blocks found in the chat.", 31);
+            return;
+        }
+        size_t take = want ? std::min((size_t)want, codes.size()) : codes.size();
+        size_t first = codes.size() - take; // the last `take` blocks, in chat order
+        std::string path = dir + "/code-" + timebuf + ".md";
+        FILE* f = fopen(path.c_str(), "wb");
+        if (!f) {
+            add_line(std::string("Cannot write ") + path + ": " + std::strerror(errno), 31);
+            return;
+        }
+        fprintf(f, "# Code blocks - %s %s\n\n", datebuf, timebuf);
+        if (take < codes.size()) {
+            fprintf(f, "(last %zu of %zu blocks in the chat)\n\n", take, codes.size());
+        }
+        for (size_t i = first; i < codes.size(); i++) {
+            fprintf(f, "## %zu. %s\n\n", i - first + 1, roles[i].c_str());
+            fprintf(f, "```%s\n%s```\n\n", langs[i].c_str(), codes[i].c_str());
+        }
+        fclose(f);
+        add_line("Saved " + path + " (" + std::to_string(take) + " code block" +
+                 (take == 1 ? "" : "s") + ")", 32);
+        return;
+    }
+
+    // ---- message export: the last `want` messages (or all of them)
+    size_t start = 0;
+    if (want && (size_t)want < conv.size()) start = conv.size() - (size_t)want;
+    std::string path = dir + "/chat-" + timebuf + ".md";
+    FILE* f = fopen(path.c_str(), "wb");
+    if (!f) {
+        add_line(std::string("Cannot write ") + path + ": " + std::strerror(errno), 31);
+        return;
+    }
+    fprintf(f, "# Chat export - %s %s\n\n", datebuf, timebuf);
+    if (start > 0) {
+        fprintf(f, "(last %zu of %zu messages)\n\n", conv.size() - start, conv.size());
+    }
+    for (size_t i = start; i < conv.size(); i++) {
+        fprintf(f, "%s\n", message_to_md(conv[i]).c_str());
+    }
+    fclose(f);
+    add_line("Saved " + path + " (" + std::to_string(conv.size() - start) +
+             " message" + (conv.size() - start == 1 ? "" : "s") + ")", 32);
+}
+
 static void run_aux_command(std::function<void()> job) {
     if (!g_connected.load()) {
         add_line("Not connected. Run /connect.", 31);
@@ -1947,6 +2148,10 @@ static void run_command(const std::string& cmd) {
         }
         g_input.clear();
         g_input_pos = 0;
+        return;
+    }
+    if (cmd == "/save" || cmd.compare(0, 6, "/save ") == 0) {
+        handle_save((cmd.size() > 6) ? cmd.substr(6) : std::string());
         return;
     }
     if (cmd == "/run" || cmd.compare(0, 5, "/run ") == 0) {
