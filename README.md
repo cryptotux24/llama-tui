@@ -11,6 +11,46 @@ The project builds **two standalone static binaries** that share the same
 - **`llama-stats`** – a read-only TUI dashboard for server status and
   performance (see [llama-stats](#llama-stats-dashboard) below).
 
+## Screenshots
+
+**Chat** – a turn with a tool call, the streamed answer and the live
+performance stats in the bottom bar:
+
+![Chat with tool call and live stats](docs/screenshots/chat.png)
+
+**`/tools`** – built-in tools first, then the MCP servers with their tool
+counts:
+
+![/tools listing](docs/screenshots/tools.png)
+
+**Direct tool call** – `/tools <server> <tool>` asks for one value per
+parameter, then executes the tool and shows the result:
+
+![Direct tool call with parameter prompts](docs/screenshots/tool-call.png)
+
+**`/set`** – runtime overrides of the `LLAMA_TUI_*` settings and the
+settings listing:
+
+![/set settings listing](docs/screenshots/set.png)
+
+**`/run` + `/queue`** – queued prompts, each running with a fresh context;
+`/queue` lists the waiting ones (`/queue rm <n>` removes one):
+
+![/run prompt queue and /queue listing](docs/screenshots/queue.png)
+
+**`/help`** – the key and command overlay:
+
+![/help overlay](docs/screenshots/help.png)
+
+**`/save`** – exports the chat to `chats/<date>/`:
+
+![/save export](docs/screenshots/save.png)
+
+All screenshots are generated from real pty runs – against the mock
+servers by default (`make screenshots`), or against a live llama-server
+with `make screenshots-live` / `python3 test/tools/capture_screenshots.py
+--live` (server URL via `LLAMA_LIVE_URL`, default `http://llama:8080`).
+
 ## Features
 
 - **Chat via OpenAI API**: `POST /v1/chat/completions` with SSE streaming

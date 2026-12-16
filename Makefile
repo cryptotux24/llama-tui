@@ -74,4 +74,14 @@ clean:
 test:
 	python3 test/run_tests.py
 
-.PHONY: all release dynamic clean test
+# Regenerate the README screenshots (docs/screenshots/*.png). Needs the
+# dynamic build and Pillow (pip install pillow). Uses the mock servers;
+# screenshots-live does the same against a real llama-server instead
+# (LLAMA_LIVE_URL, default http://llama:8080).
+screenshots: llama-tui-dynamic
+	python3 test/tools/capture_screenshots.py
+
+screenshots-live: llama-tui-dynamic
+	python3 test/tools/capture_screenshots.py --live
+
+.PHONY: all release dynamic clean test screenshots screenshots-live
